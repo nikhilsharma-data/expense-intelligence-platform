@@ -1633,6 +1633,14 @@ async def upload_file(
             df = df.dropna(subset=["date", "amount"])
             df = df[df["description"].str.len() > 0]
             rows_skipped = source_rows - len(df)
+            if rows_skipped:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"{rows_skipped} CSV row(s) failed validation. No transactions were imported; "
+                        "existing transaction history was preserved. Correct the file and upload it again."
+                    ),
+                )
             if df.empty:
                 raise HTTPException(status_code=422, detail="No valid transactions were found in this CSV")
 
@@ -1685,6 +1693,14 @@ async def upload_file(
                 normalized_transactions.append(txn)
             transactions = normalized_transactions
             rows_skipped = parsed_count - len(transactions)
+            if rows_skipped:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "The PDF contains transaction rows with invalid dates or descriptions. "
+                        "Full replacement was canceled; existing transactions were not replaced."
+                    ),
+                )
             if not transactions:
                 raise HTTPException(status_code=422, detail="No transactions with valid dates and descriptions were found in this PDF")
             if len(transactions) > MAX_UPLOAD_ROWS:
