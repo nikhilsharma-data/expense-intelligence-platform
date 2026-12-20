@@ -40,6 +40,32 @@ def test_invalid_csv_upload_does_not_delete_existing_transactions():
     conn.commit.assert_not_called()
 
 
+def test_mixed_valid_and_invalid_csv_rejects_without_replacement(monkeypatch):
+    conn, cur = MagicMock(), MagicMock()
+    bulk_calls = []
+    monkeypatch.setattr(
+        main,
+        "execute_values",
+        lambda cursor, sql, records, page_size: bulk_calls.append(list(records)),
+    )
+    csv_content = (
+        b"date,description,amount\n"
+        b"2026-01-01,Coffee,-5.00\n"
+        b"not-a-date,Invalid transaction,-7.00\n"
+    )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.upload_file(17, _upload("mixed.csv", csv_content), (conn, cur)))
+
+    assert error.value.status_code == 422
+    assert "1 CSV row(s) failed validation" in error.value.detail
+    assert "No transactions were imported" in error.value.detail
+    assert "existing transaction history was preserved" in error.value.detail
+    cur.execute.assert_not_called()
+    assert bulk_calls == []
+    conn.commit.assert_not_called()
+
+
 def test_csv_with_duplicate_normalized_headers_is_rejected_without_mutation():
     conn = MagicMock()
     cur = MagicMock()
@@ -156,6 +182,31 @@ def test_valid_pdf_upload_uses_one_bulk_insert(monkeypatch):
     assert [record[0] for record in bulk_calls[0][2]] == [28, 28]
     assert bulk_calls[0][3] == 1000
     conn.commit.assert_called_once()
+
+
+def test_mixed_valid_and_invalid_pdf_rejects_without_replacement(monkeypatch):
+    conn, cur = MagicMock(), MagicMock()
+    transactions = [
+        {"date": "01/01/2026", "description": "Valid coffee", "amount": -5.0},
+        {"date": "31/02/2026", "description": "Invalid date", "amount": -7.0},
+    ]
+    bulk_calls = []
+    monkeypatch.setattr(main, "extract_pdf_transactions", lambda _content: ("synthetic", transactions))
+    monkeypatch.setattr(
+        main,
+        "execute_values",
+        lambda cursor, sql, records, page_size: bulk_calls.append(list(records)),
+    )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(main.upload_file(28, _upload("mixed.pdf", b"pdf bytes"), (conn, cur)))
+
+    assert error.value.status_code == 422
+    assert "invalid dates or descriptions" in error.value.detail
+    assert "existing transactions were not replaced" in error.value.detail
+    cur.execute.assert_not_called()
+    assert bulk_calls == []
+    conn.commit.assert_not_called()
 
 
 def test_transaction_read_binds_the_supplied_authenticated_user_id():
