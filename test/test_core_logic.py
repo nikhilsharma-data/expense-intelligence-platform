@@ -1,9 +1,13 @@
 import pytest
 
 from main import (
+    SUPPORTED_CATEGORIES,
     safe_number,
     parse_money,
     categorize,
+    categorize_for_user,
+    normalize_merchant,
+    safe_display_merchant,
     get_date_filter,
     build_date_clause,
     parse_dr_cr_text_line,
@@ -92,6 +96,97 @@ def test_categorize(description, expected_category):
 
 def test_categorize_unknown_transaction():
     assert categorize("XYZ RANDOM MERCHANT 123") == "Others"
+
+
+def test_supported_categories_matches_all_19_categories():
+    assert len(SUPPORTED_CATEGORIES) == 19
+    assert len(set(SUPPORTED_CATEGORIES)) == 19
+    assert "Others" in SUPPORTED_CATEGORIES
+    assert "EMI & Loans" in SUPPORTED_CATEGORIES
+
+
+@pytest.mark.parametrize(
+    ("description", "expected_key"),
+    [
+        ("UPI NETFLIX REF 123456", "netflix"),
+        ("UPI/SWIGGY/123456789012/alice@okaxis", "swiggy"),
+        ("NEFT-SBIN0001234-ACME CORP INV 556677", "acme corp"),
+        ("Freshmart Grocery Store", "freshmart grocery store"),
+        ("RS Enterprises", "rs enterprises"),
+        ("RS Traders", "rs traders"),
+        ("RS Bakery", "rs bakery"),
+        ("RS-Enterprises REF 998877", "rs enterprises"),
+        ("RS. Enterprises", "rs enterprises"),
+        ("RS 500 CAFE", "cafe"),
+        ("RS. 1,250.50 SWIGGY", "swiggy"),
+        ("RS500 CAFE", "cafe"),
+        ("SWIGGY RS 250", "swiggy"),
+        ("UPI/RS 500/SWIGGY/123456", "swiggy"),
+        ("TEA SHOP", "tea shop"),
+        ("TEA STORE", "tea store"),
+        ("RS 500", None),
+        ("RS 500/-", None),
+        ("RS 500 STORE", None),
+        ("RS-123456", None),
+        ("RS STORE", None),
+        ("RS SHOP", None),
+        ("RS PAYMENT", None),
+        ("RS BANK", None),
+        ("Payment RS", None),
+        ("RS", None),
+        ("STORE-123456", None),
+        ("SHOP 445511", None),
+        ("ONLINE SHOPPING STORE", None),
+        ("ATM CASH WITHDRAWAL", None),
+        ("UPI PAYTM 9876543210", None),
+        ("PAYMENT TO BANK", None),
+        ("   ", None),
+    ],
+)
+def test_normalize_merchant_edge_cases_and_generic_rejections(description, expected_key):
+    assert normalize_merchant(description) == expected_key
+
+
+def test_normalize_merchant_avoids_unrelated_collisions_and_strips_personal_refs():
+    assert normalize_merchant("TEA SHOP") != normalize_merchant("TEA STORE")
+    assert normalize_merchant("ACME RETAIL") != normalize_merchant("ZENITH RETAIL")
+    display = safe_display_merchant("UPI/SWIGGY/123456789012/alice@okaxis/REF987654")
+    assert display == "Swiggy"
+    assert "alice" not in display.lower()
+    assert "123456789012" not in display
+    assert "okaxis" not in display.lower()
+    assert safe_display_merchant("STORE-123456") is None
+    assert safe_display_merchant("RS Enterprises") == "RS Enterprises"
+    assert normalize_merchant("RS Enterprises") != normalize_merchant("RS Traders")
+    assert normalize_merchant("RS Enterprises") != normalize_merchant("RS Bakery")
+    assert normalize_merchant("RS Enterprises") != normalize_merchant("ABC Enterprises")
+
+
+def test_categorize_for_user_priority_and_needs_categorization():
+    # User merchant rule overrides unchanged keyword rules.
+    assert categorize_for_user("UPI NETFLIX REF 123456", {"netflix": "Food"}) == (
+        "Food", False, "netflix", "merchant_rule"
+    )
+    # Without a user rule, existing keyword rules apply.
+    assert categorize_for_user("UPI NETFLIX REF 123456", {}) == (
+        "Subscriptions", False, "netflix", "keyword_rule"
+    )
+    # Unmatched descriptions fall back to Others and set needs_categorization = True.
+    assert categorize_for_user("XYZ RANDOM MERCHANT", {}) == (
+        "Others", True, "xyz random merchant", "fallback"
+    )
+    # Generic descriptions produce normalized_merchant=None without changing keyword priority.
+    assert categorize_for_user("STORE-123456", {}) == (
+        "Shopping", False, None, "keyword_rule"
+    )
+    # Generic descriptions with no matching keyword still fall back cleanly.
+    assert categorize_for_user("PAYMENT TO BANK", {}) == (
+        "Others", True, None, "fallback"
+    )
+    # Explicit user rule mapping to Others clears needs_categorization.
+    assert categorize_for_user("UPI NETFLIX REF 123456", {"netflix": "Others"}) == (
+        "Others", False, "netflix", "merchant_rule"
+    )
 
 
 # ---------------------------------------------------

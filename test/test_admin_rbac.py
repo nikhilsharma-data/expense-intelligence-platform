@@ -193,5 +193,6 @@ def test_deactivation_increments_token_version_and_signup_cannot_choose_role():
     signup_cursor.fetchone.return_value = (24,)
     main.signup(main.SignupRequest(name="Person Name", email="person@example.com", password="safe-password"), (MagicMock(), signup_cursor))
     insert_sql, _params = signup_cursor.execute.call_args.args
-    assert "INSERT INTO users (name, email, password_hash)" in insert_sql
+    assert "INSERT INTO users (name, email, password_hash, account_currency)" in insert_sql
+    assert "'INR'" in insert_sql
     assert "role" not in insert_sql.lower()

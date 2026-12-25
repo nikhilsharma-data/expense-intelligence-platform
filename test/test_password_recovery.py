@@ -252,6 +252,8 @@ def test_signup_and_login_still_hash_passwords_and_issue_access_tokens(monkeypat
     assert signup_response == {"status": "success", "user_id": 51}
     signup_sql, signup_params = signup_cur.execute.call_args.args
     assert "INSERT INTO users" in signup_sql
+    assert "account_currency" in signup_sql
+    assert "'INR'" in signup_sql
     assert bcrypt.checkpw(b"old-password-123", signup_params[2].encode("utf-8"))
     signup_conn.commit.assert_called_once()
 
