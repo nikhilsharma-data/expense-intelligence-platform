@@ -4,7 +4,6 @@ import json
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from functools import lru_cache
 from math import isfinite
 import os
 import re
@@ -34,7 +33,6 @@ from analytics import (
     monthly_spending_forecast,
     summarize_statement_coverage,
 )
-from research_evaluation import evaluate_anomaly_detection, evaluate_categorization
 from transaction_explanations import build_transaction_categorization_explanation
 from statement_parser import (
     StatementParseError,
@@ -244,7 +242,6 @@ class DashboardOverviewOut(BaseModel):
     coverage: dict = Field(default_factory=dict)
     forecast: dict
     anomalies: dict
-    research_evaluation: dict
 
 
 class MeOut(BaseModel):
@@ -3766,7 +3763,6 @@ def build_dashboard_overview(
         "coverage": coverage,
         "forecast": forecast,
         "anomalies": anomalies,
-        "research_evaluation": get_research_evaluation_payload(),
     }
 
 
@@ -3847,18 +3843,3 @@ def unusual_spending(user_id: int = Depends(get_current_user_id), db=Depends(get
         logger.exception("Anomaly analysis failed")
         raise HTTPException(status_code=500, detail="Unusual spending analysis could not be calculated")
 
-
-@lru_cache(maxsize=1)
-def get_research_evaluation_payload():
-    """Compute fixed, user-independent synthetic metrics once per process."""
-    return {
-        "categorization": evaluate_categorization(categorize),
-        "anomaly_detection": evaluate_anomaly_detection(),
-        "data_scope": "Synthetic evaluation examples only; no user transactions are scored.",
-    }
-
-
-@app.get("/research-evaluation")
-def research_evaluation(user_id: int = Depends(get_current_user_id), db=Depends(get_db)):
-    """Return reproducible synthetic-data evaluation results for the demo."""
-    return get_research_evaluation_payload()
