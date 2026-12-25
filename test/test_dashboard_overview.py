@@ -61,7 +61,7 @@ def test_dashboard_overview_builds_existing_sections_from_synthetic_rows():
     assert overview["coverage"]["complete_months"] == []
     assert overview["forecast"]["available"] is False
     assert overview["forecast"]["history_months"] == 0
-    assert overview["research_evaluation"]["data_scope"].startswith("Synthetic evaluation")
+    assert "research_evaluation" not in overview
 
 
 def test_dashboard_overview_filters_date_sensitive_sections_but_keeps_history():
@@ -109,7 +109,7 @@ def test_dashboard_overview_is_authenticated_scoped_and_uses_one_transaction_que
     assert set(body) == {
         "summary", "categories", "trend", "insights", "transactions",
         "transactions_total", "available_categories", "needs_categorization_count",
-        "account_currency", "coverage", "forecast", "anomalies", "research_evaluation",
+        "account_currency", "coverage", "forecast", "anomalies",
     }
     assert body["account_currency"] == "INR"
     assert body["forecast"]["currency"] == "Confirmed account currency: INR. No conversion is performed."
@@ -123,7 +123,7 @@ def test_dashboard_overview_is_authenticated_scoped_and_uses_one_transaction_que
     assert body["coverage"]["complete_months"] == ["2026-01"]
     assert body["available_categories"] == list(main.SUPPORTED_CATEGORIES)
     assert len(body["available_categories"]) == 19
-    assert len(body["research_evaluation"]["categorization"]["methods"]) == 2
+    assert "research_evaluation" not in body
     assert connection_factory.call_count == 1
     assert auth_cursor.execute.call_args.args[1] == (73,)
     assert query_cursor.execute.call_count == 3
@@ -161,7 +161,6 @@ def test_dashboard_initial_load_uses_one_authenticated_overview_request(monkeypa
         "available_categories": ["Food"],
         "forecast": {},
         "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **kwargs):
@@ -215,7 +214,6 @@ def test_overview_recent_transactions_table_excludes_extra_explanation_field(mon
         "available_categories": ["Food"],
         "forecast": {},
         "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **_kwargs):
@@ -247,7 +245,6 @@ def test_transactions_page_uses_bearer_search_category_and_bounded_pages(monkeyp
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0,
         "available_categories": ["Food"], "forecast": {}, "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **kwargs):
@@ -314,7 +311,6 @@ def test_import_page_previews_then_submits_append_with_authentication(monkeypatc
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0,
         "available_categories": [], "forecast": {}, "anomalies": {},
-        "research_evaluation": {},
     }
     def fake_get(url, **_kwargs):
         if url.endswith("/me"):
@@ -393,7 +389,6 @@ def test_import_page_never_fabricates_inr_consent_and_fails_closed(monkeypatch):
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0,
         "available_categories": [], "forecast": {}, "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **_kwargs):
@@ -490,7 +485,6 @@ def test_import_page_persists_inr_confirmation_across_revalidate_and_shows_notic
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0,
         "available_categories": [], "forecast": {}, "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **_kwargs):
@@ -550,7 +544,6 @@ def test_import_page_clears_statement_state_on_logout_and_account_change(monkeyp
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0,
         "available_categories": [], "forecast": {}, "anomalies": {},
-        "research_evaluation": {},
     }
     active_user = {"id": 81, "name": "User One"}
 
@@ -628,7 +621,6 @@ def test_import_page_removes_reverted_invalid_row_correction(monkeypatch):
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0,
         "available_categories": [], "forecast": {}, "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **_kwargs):
@@ -689,7 +681,7 @@ def test_admin_portal_navigation_and_read_only_views_use_authenticated_api(monke
         "summary": {"total": 0, "total_expense": 0, "total_income": 0, "savings_percent": 0},
         "categories": [], "trend": [], "insights": {"insights": []},
         "transactions": [], "transactions_total": 0, "available_categories": [],
-        "forecast": {}, "anomalies": {}, "research_evaluation": {},
+        "forecast": {}, "anomalies": {},
     }
 
     def fake_get(url, **kwargs):
@@ -742,7 +734,6 @@ def _base_overview(needs_count=0, transactions=None):
         "needs_categorization_count": needs_count,
         "forecast": {},
         "anomalies": {},
-        "research_evaluation": {},
     }
 
 
@@ -1160,7 +1151,6 @@ def test_empty_overview_displays_unconfirmed_coverage_notice_without_zero_claim(
         "coverage": {"has_coverage": False, "complete_months": [], "partial_months": [], "uncovered_months": []},
         "forecast": {},
         "anomalies": {},
-        "research_evaluation": {},
     }
 
     def fake_get(url, **_kwargs):

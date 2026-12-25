@@ -16,25 +16,29 @@ Source worktrees remain untouched as backups (`Expense_Tracker-ux` and `Expense_
 | Canonical DEV path | Origin | SHA-256 | Notes |
 |---|---|---|---|
 | `research/__init__.py` | New package marker | `5BD018A16D9AB9987CBB56233BEA7EF6AC4B34FAA207A0003F93F72D42904B6B` | Keeps research modules grouped under `research/` |
-| `research/categorization_research.py` | `Expense_Tracker-ux/categorization_research.py` | `1DC06C026D5E2DBD0AC4D260E949CDBFE2A958659305C88EC343E6C411B4E71C` | Byte-identical copy |
+| `research/categorization_research.py` | `Expense_Tracker-ux/categorization_research.py` | `1DC06C026D5E2DBD0AC4D260E949CDBFE2A958659305C88EC343E6C411B4E71C` *(original import)* | Import updated to `from research.research_evaluation import CATEGORIES` during viva cleanup (methodology unchanged) |
+| `research/research_evaluation.py` | Relocated from root `research_evaluation.py` | — | Synthetic keyword-vs-NB and median/MAD anomaly benchmarks; no longer exposed by production API or dashboard |
 | `research/docs/CATEGORIZATION_RESEARCH_NOTES.md` | `Expense_Tracker-ux/docs/CATEGORIZATION_RESEARCH_NOTES.md` | `0A87B2D822AA2A6627FBCDAA105F84535EBE4C556B7CA59C6E495DBB262B9689` | Byte-identical copy |
 | `research/forecasting_research.py` | `Expense_Tracker-ux` / `ux-integration` | `9AE6424B06F39BE5382920FBC7294515D1A50FE00A6DD6E53910E15FBFD6E440` | Verified byte-identical across both UX worktrees; single copy retained |
 | `research/docs/ARIMA_SYNTHETIC_EXPERIMENT_REPORT.md` | `Expense_Tracker-ux` / `ux-integration` | `AF4DD7979F10B90D0CB03A1E38A8148C0F82ABA53DA48C330377FD51D3833254` | Verified byte-identical across both UX worktrees; single copy retained |
-| `research/tests/test_categorization_models.py` | Adapted from `Expense_Tracker-ux/test/test_categorization_models.py` | `F425B4ECB756C2E66C2965B8EBD6C3D390B9D583030CB693FEFBD0C7D6C2DB31` | Added `sys.path` setup + `pytest.importorskip` guards for `sklearn`/`lime`; removed 4 stale `ux` production-explanation tests superseded by `test/test_transaction_explanations.py` |
+| `research/tests/test_categorization_models.py` | Adapted from `Expense_Tracker-ux/test/test_categorization_models.py` | `F425B4ECB756C2E66C2965B8EBD6C3D390B9D583030CB693FEFBD0C7D6C2DB31` *(prior to import update)* | Added `sys.path` setup + `pytest.importorskip` guards for `sklearn`/`lime`; removed 4 stale `ux` production-explanation tests superseded by `test/test_transaction_explanations.py`; updated import to `research.research_evaluation` |
+| `research/tests/test_research_evaluation.py` | Relocated from `test/test_research_evaluation.py` | — | Preserves all 5 synthetic evaluation tests; removed only the deleted `main.get_research_evaluation_payload` cache test |
 | `research/tests/test_forecasting_research.py` | Adapted from `Expense_Tracker-ux/test/test_forecasting_research.py` | `D9E9C101F57DE93F4BD200AC48E4998B30B9974A08DF8B8EAE27F41572D36AAD` | Added `sys.path` setup + explicit `coverage_intervals=[(date(2024, 1, 1), date(2024, 4, 30))]` for Phase 7 production baseline check |
 
 Original forecasting test file hash (identical in both UX worktrees prior to adaptation): `D4A81BCA755E48DBD4163CE486000A7FF231E19007BB633990725F7CD094DFD4`.
 
 ## Reproduction Environment
 
-Fresh reproduction was executed on 2026-12-24 using canonical DEV's `.venv` Python runtime with read-only access to the existing `Expense_Tracker-ux\.venv-ux\Lib\site-packages` (no packages installed into DEV `.venv`, no PostgreSQL connection):
+Historical reproduction on 2026-12-24 used Python `3.11.9` with optional research dependencies installed separately from production `requirements.txt` (no PostgreSQL connection):
 
 - Python: `3.11.9`
-- NumPy: `2.4.6`
+- NumPy: `2.4.6` *(resolved transitively by pandas/scikit-learn/statsmodels)*
 - SciPy: `1.17.1`
 - scikit-learn: `1.7.2`
 - lime: `0.2.0.1`
 - statsmodels: `0.15.0`
+
+Exact optional research packages are recorded in [`../requirements-research.txt`](../requirements-research.txt).
 
 ---
 
@@ -152,24 +156,34 @@ Pooled `three_month_total` MAE / RMSE:
 
 ---
 
-## How to Reproduce (PowerShell, Isolated Research Dependencies)
+## How to Reproduce (Independent `.venv-research` Environment)
 
-Run from `C:\Users\Kalpana\.vscode\Expense_Tracker` without modifying DEV `.venv` or connecting to PostgreSQL:
-
-```powershell
-$env:PYTHONDONTWRITEBYTECODE = '1'
-$env:PYTHONPATH = 'C:\Users\Kalpana\.vscode\Expense_Tracker;C:\Users\Kalpana\.vscode\Expense_Tracker\research;C:\Users\Kalpana\.vscode\Expense_Tracker-ux\.venv-ux\Lib\site-packages'
-$env:JWT_SECRET_KEY = 'local-research-test-only'
-.\.venv\Scripts\python.exe -m pytest research\tests\test_categorization_models.py research\tests\test_forecasting_research.py -q
-```
-
-To rerun both experiments directly:
+Create a standalone Python 3.11 environment from the repository root (without touching the production runtime `requirements.txt` or connecting to PostgreSQL):
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import json, categorization_research as c, forecasting_research as f; r=c.evaluate_categorization_models(); a=f.evaluate_synthetic_forecasting(); print('CAT_SELECTED', r['selected_model'], 'VAL', r['validation_metrics']); print('ARIMA_SEED', a['dataset_seed'], 'DIAG', a['fit_diagnostics'])"
+# 1. Create and activate an independent Python 3.11 research environment
+py -3.11 -m venv .venv-research
+.\.venv-research\Scripts\Activate.ps1
+
+# 2. Install application and development test dependencies
+python -m pip install --upgrade pip
+python -m pip install -r requirements-dev.txt
+
+# 3. Install optional academic research dependencies
+python -m pip install -r requirements-research.txt
+
+# 4. Run all research tests from the repository root
+$env:JWT_SECRET_KEY = "local-research-test-only"
+python -m pytest research/tests -q
 ```
 
-When running the normal DEV safe test suite (without `PYTHONPATH` pointing to `.venv-ux`), `research/tests/test_categorization_models.py` skips cleanly via `pytest.importorskip` and the `statsmodels`-dependent test in `research/tests/test_forecasting_research.py` skips cleanly while the rest pass.
+To rerun both experiments directly from the repository root inside `.venv-research`:
+
+```powershell
+python -c "from research import categorization_research as c, forecasting_research as f; r=c.evaluate_categorization_models(); a=f.evaluate_synthetic_forecasting(); print('CAT_SELECTED', r['selected_model'], 'VAL', r['validation_metrics']); print('ARIMA_SEED', a['dataset_seed'], 'DIAG', a['fit_diagnostics'])"
+```
+
+When running the normal application development environment (`requirements-dev.txt` only, without `requirements-research.txt`), `research/tests/test_categorization_models.py` and the `statsmodels`-dependent test in `research/tests/test_forecasting_research.py` skip cleanly via `pytest.importorskip`. `research/tests/test_research_evaluation.py` runs using the application's development environment (it imports `main.categorize` and `analytics.detect_unusual_spending`) without depending on optional ML packages (`scikit-learn`, `lime`, `statsmodels`, `scipy`) from another worktree.
 
 ## Remaining Research Gaps
 - No real-user, independently human-labeled, privacy-reviewed bank narration dataset exists yet for evaluating ML categorization or confidence-based review cutoffs.

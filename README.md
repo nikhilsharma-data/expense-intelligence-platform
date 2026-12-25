@@ -42,17 +42,38 @@ Architecture: **Streamlit** (`dashboard.py`) -> **FastAPI** (`main.py`) -> **Pos
 |   |   `-- 005_statement_coverage.py
 |   |-- bootstrap_admin.py          # Interactive first-admin provisioning CLI
 |   `-- evaluate_forecast.py        # CLI forecast comparison (requires explicit --coverage)
-|-- test/                           # Unit, API, AppTest, and opt-in PostgreSQL integration tests
+|-- test/                           # Unit, API, AppTest, parser fixture, and opt-in PostgreSQL integration tests
 |-- demo_data/statements/           # Synthetic INR demo statement pack (see README there)
-|-- research/                       # Isolated M.Tech LIME & ARIMA research (not production)
-|-- docs/                           # Setup, validation, and audit documentation
+|-- research/                       # Isolated M.Tech research (evaluation, LIME, ARIMA; not production)
+|   |-- research_evaluation.py
+|   |-- categorization_research.py
+|   |-- forecasting_research.py
+|   |-- docs/
+|   `-- tests/
+|-- docs/
+|   |-- LOCAL_SETUP_AND_VALIDATION.md
+|   `-- archive/ENGINEERING_AUDIT_2026-09-13.md
+|-- .devcontainer/                  # VS Code / Codespaces container configuration
+|-- .streamlit/                     # Streamlit theme configuration (config.toml)
+|-- .env.example                    # Safe environment variable template (no real values)
+|-- .gitignore                      # Ignore rules (.venv*/, .env*, *.pdf except Dec demo PDF)
+|-- .gitattributes                  # Preserves binary integrity of the synthetic demo PDF
 |-- pytest.ini                      # Defines the opt-in `integration` pytest marker
 |-- requirements.txt                # Runtime dependencies
 |-- requirements-dev.txt            # Runtime + pytest/httpx2 test dependencies
-`-- .env.example                    # Environment variable template (no real values)
+`-- requirements-research.txt       # Optional isolated research dependencies (not for production)
 ```
 
 ## Configuration (Environment Variables)
+
+### Environment Separation
+
+Keep credentials and environment configuration strictly isolated across environments:
+
+- **Local ignored `.env`:** existing **Neon DEV** credentials only.
+- **Render private environment variables:** **Neon PROD** credentials and production JWT secret.
+- **Streamlit Community Cloud Secrets:** `EXPENSE_API_BASE_URL` and `EXPENSE_DEPLOYMENT_ENV=production` only.
+- **GitHub:** safe `.env.example` placeholders only (never commit actual credentials).
 
 Copy `.env.example` to `.env` for local backend configuration and keep `.env` out of Git. Never place real hostnames, database URLs, credentials, JWT secrets, or API keys in documentation or source control.
 
@@ -198,7 +219,6 @@ GET    /insights
 GET    /dashboard-overview
 GET    /forecast
 GET    /anomalies
-GET    /research-evaluation
 ```
 
 ## Upload Format, Import Workflow, and Categorization
@@ -242,7 +262,7 @@ Limitations: Scanned/image-only PDFs and OCR are unsupported. No bank-specific s
 - **Coverage-aware monthly averages:** `Average monthly spend` in Overview insights averages expenses across **complete covered months** (counting confirmed zero-transaction complete months as `0.0`), while excluding uncovered and partial months.
 - **Coverage-gated forecasting (`analytics.py`):** `monthly_spending_forecast()` requires explicit `coverage_intervals` and **never** infers coverage from transaction dates. Uncovered months remain unknown (not zero), and partial months do not count as complete. A 1-month forecast (mean of the trailing 3 consecutive complete covered months) requires at least 3 consecutive complete covered months; chronological rolling-origin MAE/RMSE vs. the last-observed-month baseline requires at least 2 held-out periods. Outputs carry no confidence interval or accuracy guarantee.
 - **Unusual-spending alerts (`analytics.py`):** `detect_unusual_spending()` compares each expense against earlier same-category expenses using a robust median/MAD rule (`minimum_history=3`, `threshold=3.5`). Results are review indicators, not fraud findings.
-- **Academic research separation (`research/`):** The `Research` tab (`GET /research-evaluation`) returns synthetic evaluation data only. Separate M.Tech experiments comparing Multinomial Naive Bayes, Logistic Regression, mask-disjoint LIME perturbation evaluation, and rolling-origin ARIMA forecasting reside in [`research/`](research/README.md). **LIME and ARIMA are not production features** and their optional packages (`scikit-learn`, `lime`, `statsmodels`, `scipy`) are intentionally excluded from `requirements.txt`.
+- **Academic research separation (`research/`):** All synthetic benchmark and academic experiment code is isolated under [`research/`](research/README.md) — including `research/research_evaluation.py` (fixed rule-vs-Naive-Bayes and anomaly benchmarks), Multinomial Naive Bayes / Logistic Regression / mask-disjoint LIME evaluation, and rolling-origin ARIMA forecasting. **No research endpoint or `Research` tab is exposed in the production API or dashboard**, **LIME and ARIMA are not production features**, and optional research packages (`scikit-learn`, `lime`, `statsmodels`, `scipy`) are intentionally excluded from `requirements.txt`.
 
 ### Forecast Evaluation CLI
 
@@ -269,10 +289,11 @@ Remove-Item Env:ALLOW_TEST_DB_DESTRUCTIVE_SETUP -ErrorAction SilentlyContinue
 
 Recorded test results (kept separate because they were executed in separate runs):
 
-- **Latest non-PostgreSQL safe suite (Phase 9D.5):** `387 passed, 2 skipped, 44 deselected, 3 warnings` (pre-existing `DeprecationWarning` entries from `starlette/testclient.py`, `main.py` `@app.on_event("startup")`, and `fastapi/applications.py`).
-- **PostgreSQL integration suite (earlier recorded run, not rerun in Phase 9D.5):** `44 passed` across the five `*_integration.py` modules against an isolated local PostgreSQL test database.
+- **Latest non-PostgreSQL safe suite (viva cleanup):** `384 passed, 2 skipped, 44 deselected, 3 warnings` (pre-existing `DeprecationWarning` entries from `main.py` `@app.on_event("startup")`, `fastapi/applications.py`, and `starlette/testclient.py`).
+- **Isolated research test suite (viva cleanup, optional research dependencies):** `34 passed, 2 warnings` across `research/tests/`.
+- **PostgreSQL integration suite (earlier recorded run, not rerun during viva cleanup):** `44 passed` against an isolated local PostgreSQL test database.
 
-The two runs are separate results; the full 431 passed count was not executed in a single run. Optional research tests requiring `scikit-learn`, `lime`, or `statsmodels` skip cleanly when run in `.venv` without those research packages; see [`research/README.md`](research/README.md).
+The suites above are separate results and were not executed in a single combined run. Optional research tests requiring `scikit-learn`, `lime`, or `statsmodels` skip cleanly when run in `.venv` without `requirements-research.txt`; see [`research/README.md`](research/README.md).
 
 ## Demo Data and Documentation
 

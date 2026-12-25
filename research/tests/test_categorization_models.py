@@ -435,6 +435,6 @@ def test_transaction_explanation_presentation_helper_returns_compact_plain_text(
 
 
 def test_challenge_is_independent_of_rule_vocabulary_for_existing_coverage_check():
-    from research_evaluation import CATEGORIZATION_INDEPENDENT_DATA
+    from research.research_evaluation import CATEGORIZATION_INDEPENDENT_DATA
 
     assert all(main.categorize(text) == "Others" for text, _label in CATEGORIZATION_INDEPENDENT_DATA)

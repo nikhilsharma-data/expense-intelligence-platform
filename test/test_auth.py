@@ -128,7 +128,7 @@ def test_all_user_data_routes_depend_on_verified_identity():
     protected_paths = {
         "/upload", "/delete-transactions", "/delete-account", "/summary",
         "/transactions", "/category-breakdown", "/monthly-trend", "/insights",
-        "/forecast", "/anomalies", "/research-evaluation", "/dashboard-overview", "/logout",
+        "/forecast", "/anomalies", "/dashboard-overview", "/logout",
     }
     routes = {route.path: route for route in main.app.routes if getattr(route, "path", None)}
     for path in protected_paths:
@@ -139,58 +139,7 @@ def test_all_user_data_routes_depend_on_verified_identity():
         assert any(dependency.call is main.require_admin for dependency in routes[path].dependant.dependencies)
         assert any(dependency.call is main.get_db for dependency in routes[path].dependant.dependencies)
     assert any(dependency.call is main.get_current_principal for dependency in routes["/me"].dependant.dependencies)
-
-
-def test_research_evaluation_endpoint_rejects_unauthenticated_http_request(monkeypatch):
-    monkeypatch.setattr(main.app.router, "on_startup", [])
-    response = TestClient(main.app).get("/research-evaluation")
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == "Bearer authentication is required"
-
-
-def test_research_evaluation_endpoint_accepts_authenticated_http_request(monkeypatch):
-    monkeypatch.setattr(main.app.router, "on_startup", [])
-    connections = []
-
-    def connection_factory():
-        conn = _db_for_token_version(3)
-        connections.append(conn)
-        return conn
-
-    monkeypatch.setattr(main, "get_db_connection", connection_factory)
-    token = jwt.encode(
-        {
-            "sub": "73",
-            "token_version": 3,
-            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
-        },
-        main.JWT_SECRET_KEY,
-        algorithm=main.JWT_ALGORITHM,
-    )
-
-    response = TestClient(main.app).get(
-        "/research-evaluation",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-
-    assert response.status_code == 200
-    assert len(connections) == 1
-    connections[0].close.assert_called_once()
-    body = response.json()
-
-    assert set(body) == {"categorization", "anomaly_detection", "data_scope"}
-    assert body["data_scope"].startswith("Synthetic evaluation examples only")
-    categorization = body["categorization"]
-    assert isinstance(categorization["dataset_size"], int)
-    assert isinstance(categorization["independent_synthetic_holdout"]["evaluation_size"], int)
-    assert set(categorization["methods"]) == {"keyword_rules_baseline", "multinomial_naive_bayes"}
-    anomaly = body["anomaly_detection"]
-    assert isinstance(anomaly["evaluation_size"], int)
-    assert isinstance(anomaly["unscored_insufficient_history"], int)
-    assert isinstance(anomaly["confusion_matrix"]["true_positive"], int)
-    assert anomaly["cases"]
-    assert not {"user_id", "email", "transactions"}.intersection(body)
+    assert "/research-evaluation" not in routes
 
 
 def test_authenticated_http_request_shares_one_database_connection(monkeypatch):
