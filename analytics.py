@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from bisect import bisect_right, insort
+import calendar
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from math import isfinite, sqrt
 
 
@@ -20,9 +21,184 @@ def _as_date(value):
     return None
 
 
-def _monthly_series(rows):
+def _month_bounds(year, month):
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def _iter_months(start_month, end_month):
+    year, month = start_month
+    while (year, month) <= end_month:
+        yield year, month
+        if month == 12:
+            year, month = year + 1, 1
+        else:
+            month += 1
+
+
+def merge_coverage_intervals(intervals):
+    """Return sorted, non-overlapping coverage intervals merging adjacent days."""
+    parsed = []
+    for item in intervals or ():
+        if not item or len(item) < 2:
+            continue
+        start = _as_date(item[0])
+        end = _as_date(item[1])
+        if start is None or end is None or end < start:
+            continue
+        parsed.append((start, end))
+    if not parsed:
+        return []
+    parsed.sort()
+    merged = [parsed[0]]
+    for start, end in parsed[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + timedelta(days=1):
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _month_coverage_detail(year, month, merged_intervals):
+    month_start, month_end = _month_bounds(year, month)
+    days_in_month = (month_end - month_start).days + 1
+    covered_ranges = []
+    covered_days = 0
+    for start, end in merged_intervals:
+        if end < month_start or start > month_end:
+            continue
+        clipped_start = max(start, month_start)
+        clipped_end = min(end, month_end)
+        covered_ranges.append((clipped_start, clipped_end))
+        covered_days += (clipped_end - clipped_start).days + 1
+
+    missing_ranges = []
+    cursor = month_start
+    for start, end in covered_ranges:
+        if cursor < start:
+            missing_ranges.append((cursor, start - timedelta(days=1)))
+        cursor = max(cursor, end + timedelta(days=1))
+    if cursor <= month_end:
+        missing_ranges.append((cursor, month_end))
+
+    if covered_days == days_in_month:
+        status = "complete"
+    elif covered_days > 0:
+        status = "partial"
+    else:
+        status = "uncovered"
+
+    return {
+        "month": f"{year:04d}-{month:02d}",
+        "status": status,
+        "covered_days": covered_days,
+        "days_in_month": days_in_month,
+        "covered_ranges": [
+            {"start": start.isoformat(), "end": end.isoformat()}
+            for start, end in covered_ranges
+        ],
+        "missing_ranges": [
+            {"start": start.isoformat(), "end": end.isoformat()}
+            for start, end in missing_ranges
+        ],
+    }
+
+
+def _next_month_tuple(year, month):
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def _trailing_consecutive_complete_months(complete_month_keys):
+    """Return the latest consecutive run of complete (year, month) tuples."""
+    if not complete_month_keys:
+        return []
+    ordered = sorted(set(complete_month_keys))
+    run = [ordered[-1]]
+    for prev_key in reversed(ordered[:-1]):
+        if _next_month_tuple(*prev_key) == run[-1]:
+            run.append(prev_key)
+        else:
+            break
+    run.reverse()
+    return run
+
+
+def summarize_statement_coverage(coverage_intervals=None, transaction_dates=()):
+    """Classify calendar months as complete, partial, or uncovered.
+
+    Coverage is derived solely from explicit ``coverage_intervals``. Transaction
+    dates never imply coverage; they only ensure months containing imported data
+    appear honestly as ``uncovered`` (or ``partial``) until covered.
+    """
+    raw_valid_count = 0
+    for item in coverage_intervals or ():
+        if not item or len(item) < 2:
+            continue
+        start = _as_date(item[0])
+        end = _as_date(item[1])
+        if start is not None and end is not None and end >= start:
+            raw_valid_count += 1
+
+    merged = merge_coverage_intervals(coverage_intervals)
+    tx_dates = [parsed for value in (transaction_dates or ()) if (parsed := _as_date(value)) is not None]
+    span_dates = []
+    for start, end in merged:
+        span_dates.extend((start, end))
+    span_dates.extend(tx_dates)
+
+    if not span_dates:
+        return {
+            "has_coverage": False,
+            "intervals": [],
+            "raw_interval_count": 0,
+            "complete_months": [],
+            "partial_months": [],
+            "uncovered_months": [],
+            "trailing_consecutive_complete_months": [],
+            "months": [],
+        }
+
+    first_date = min(span_dates)
+    last_date = max(span_dates)
+    months = []
+    complete_keys = []
+    complete_months = []
+    partial_months = []
+    uncovered_months = []
+    for year, month in _iter_months((first_date.year, first_date.month), (last_date.year, last_date.month)):
+        detail = _month_coverage_detail(year, month, merged)
+        months.append(detail)
+        if detail["status"] == "complete":
+            complete_keys.append((year, month))
+            complete_months.append(detail["month"])
+        elif detail["status"] == "partial":
+            partial_months.append(detail["month"])
+        else:
+            uncovered_months.append(detail["month"])
+
+    trailing_keys = _trailing_consecutive_complete_months(complete_keys)
+    return {
+        "has_coverage": bool(merged),
+        "intervals": [
+            {"period_start": start.isoformat(), "period_end": end.isoformat()}
+            for start, end in merged
+        ],
+        "raw_interval_count": raw_valid_count,
+        "complete_months": complete_months,
+        "partial_months": partial_months,
+        "uncovered_months": uncovered_months,
+        "trailing_consecutive_complete_months": [
+            f"{year:04d}-{month:02d}" for year, month in trailing_keys
+        ],
+        "months": months,
+    }
+
+
+def _monthly_expense_totals(rows):
     totals = defaultdict(float)
     transaction_counts = defaultdict(int)
+    observed_dates = []
     for txn_date, amount in rows:
         txn_date = _as_date(txn_date)
         try:
@@ -34,27 +210,8 @@ def _monthly_series(rows):
         key = (txn_date.year, txn_date.month)
         totals[key] += abs(amount)
         transaction_counts[key] += 1
-    if not totals:
-        return [], [], 0
-
-    first_year, first_month = min(totals)
-    last_year, last_month = max(totals)
-    points = []
-    amounts = []
-    year, month = first_year, first_month
-    while (year, month) <= (last_year, last_month):
-        key = (year, month)
-        points.append({
-            "month": f"{year:04d}-{month:02d}",
-            "total": round(totals.get(key, 0.0), 2),
-            "transactions": transaction_counts.get(key, 0),
-        })
-        amounts.append(totals.get(key, 0.0))
-        if month == 12:
-            year, month = year + 1, 1
-        else:
-            month += 1
-    return points, amounts, sum(transaction_counts.values())
+        observed_dates.append(txn_date)
+    return totals, transaction_counts, observed_dates
 
 
 def evaluate_monthly_forecast(months, values, window=3, minimum_periods=2):
@@ -117,47 +274,136 @@ def evaluate_monthly_forecast(months, values, window=3, minimum_periods=2):
     return result
 
 
-def monthly_spending_forecast(rows, minimum_history=3, window=3, minimum_evaluation_periods=2):
-    """Forecast next month's expense total with a recent-month mean.
+def monthly_spending_forecast(
+    rows,
+    minimum_history=3,
+    window=3,
+    minimum_evaluation_periods=2,
+    *,
+    coverage_intervals=None,
+):
+    """Forecast next month's expense total from consecutive complete covered months.
 
-    Amounts follow the app's signed convention: expenses are negative. Forecast
-    values preserve imported units because the database has no currency field.
+    Amounts follow the app's signed convention: expenses are negative. Missing
+    or uncovered calendar months are never treated as zero spending, and
+    coverage is never inferred from transaction dates. A transaction-free month
+    counts as zero spending only when confirmed statement coverage covers the
+    entire calendar month.
     """
-    history, values, transaction_count = _monthly_series(rows)
+    totals, transaction_counts, observed_dates = _monthly_expense_totals(rows)
+    coverage = summarize_statement_coverage(coverage_intervals, observed_dates)
+    history = []
+    for item in coverage["months"]:
+        year, month = map(int, item["month"].split("-"))
+        key = (year, month)
+        tx_count = transaction_counts.get(key, 0)
+        status = item["status"]
+        if status == "complete":
+            total_value = round(totals.get(key, 0.0), 2)
+        elif tx_count > 0:
+            total_value = round(totals.get(key, 0.0), 2)
+        else:
+            # Missing coverage with no imported rows is unknown, never zero.
+            total_value = None
+        history.append({
+            "month": item["month"],
+            "total": total_value,
+            "transactions": tx_count,
+            "coverage_status": status,
+        })
+
+    trailing_months = coverage["trailing_consecutive_complete_months"]
+    complete_values = []
+    complete_tx_count = 0
+    for month_label in trailing_months:
+        year, month = map(int, month_label.split("-"))
+        key = (year, month)
+        complete_values.append(totals.get(key, 0.0))
+        complete_tx_count += transaction_counts.get(key, 0)
+
+    excluded_months = [
+        item["month"] for item in coverage["months"]
+        if item["status"] in {"partial", "uncovered"}
+    ]
+    evaluation = evaluate_monthly_forecast(
+        trailing_months,
+        complete_values,
+        window=window,
+        minimum_periods=minimum_evaluation_periods,
+    )
     base = {
         "horizon_months": 1,
-        "history_months": len(history),
-        "history_transactions": transaction_count,
+        "history_months": len(trailing_months),
+        "history_transactions": complete_tx_count,
+        "total_imported_expense_transactions": sum(transaction_counts.values()),
         "historical_actuals": history,
+        "coverage": coverage,
+        "excluded_months": excluded_months,
         "currency": "Unknown; amounts are shown in imported units.",
-        "evaluation": evaluate_monthly_forecast(
-            [item["month"] for item in history], values,
-            window=window, minimum_periods=minimum_evaluation_periods,
-        ),
+        "evaluation": evaluation,
     }
-    if len(values) < minimum_history:
+    if not coverage["has_coverage"]:
         base.update({
             "available": False,
-            "reason": (f"A forecast needs at least {minimum_history} calendar months of expense history; "
-                       f"{len(values)} available. Missing months between transactions count as zero."),
-            "method": f"A one-month forecast uses the arithmetic mean of up to the latest {window} calendar months.",
+            "reason": (
+                f"Statement coverage must be confirmed for at least {minimum_history} "
+                "consecutive complete calendar months before forecasting is enabled. "
+                "Coverage is never inferred from transaction dates."
+            ),
+            "method": (
+                f"A one-month forecast uses the arithmetic mean of up to the latest "
+                f"{window} consecutive complete calendar months."
+            ),
             "forecast_month": None,
             "forecast_amount": None,
             "baseline_amount": None,
         })
         return base
 
-    recent = values[-window:]
-    last_year, last_month = map(int, history[-1]["month"].split("-"))
-    next_month = f"{last_year + (last_month == 12):04d}-{1 if last_month == 12 else last_month + 1:02d}"
+    if len(trailing_months) < minimum_history:
+        gap_notes = []
+        if coverage["partial_months"]:
+            gap_notes.append(f"partial: {', '.join(coverage['partial_months'])}")
+        if coverage["uncovered_months"]:
+            gap_notes.append(f"uncovered: {', '.join(coverage['uncovered_months'])}")
+        gap_suffix = f" Incomplete/missing months ({'; '.join(gap_notes)}) are excluded and never treated as zero." if gap_notes else ""
+        base.update({
+            "available": False,
+            "reason": (
+                f"A forecast needs at least {minimum_history} consecutive complete calendar "
+                f"months of confirmed statement coverage; {len(trailing_months)} available.{gap_suffix}"
+            ),
+            "method": (
+                f"A one-month forecast uses the arithmetic mean of up to the latest "
+                f"{window} consecutive complete calendar months."
+            ),
+            "forecast_month": None,
+            "forecast_amount": None,
+            "baseline_amount": None,
+        })
+        return base
+
+    recent = complete_values[-window:]
+    last_year, last_month = map(int, trailing_months[-1].split("-"))
+    next_year, next_month_num = _next_month_tuple(last_year, last_month)
+    next_month = f"{next_year:04d}-{next_month_num:02d}"
+    exclusion_note = (
+        f" Partial or uncovered month(s) excluded from the calculation: {', '.join(excluded_months)}."
+        if excluded_months
+        else ""
+    )
     base.update({
         "available": True,
         "reason": None,
         "forecast_month": next_month,
         "forecast_amount": round(sum(recent) / len(recent), 2),
-        "baseline_amount": round(values[-1], 2),
-        "method": (f"One month ahead: arithmetic mean of the latest {len(recent)} calendar months "
-                   "of expenses, including zero-spend months. The baseline uses the last observed month."),
+        "baseline_amount": round(complete_values[-1], 2),
+        "method": (
+            f"One month ahead: arithmetic mean of the latest {len(recent)} consecutive "
+            "complete calendar months of confirmed statement coverage (transaction-free "
+            "covered months count as zero). The baseline uses the latest complete month."
+            f"{exclusion_note}"
+        ),
         "limitations": "Small-sample historical estimate. It has no confidence interval or accuracy guarantee.",
     })
     return base
@@ -240,6 +486,7 @@ def detect_unusual_spending(rows, minimum_history=3, threshold=3.5):
 
     flags = []
     histories = defaultdict(list)
+    assessed_set = set()
     pending = []
     active_date = None
 
@@ -256,6 +503,7 @@ def detect_unusual_spending(rows, minimum_history=3, threshold=3.5):
         if len(history) < minimum_history:
             pending.append((txn["category"], txn["amount"]))
             continue
+        assessed_set.add(txn["category"])
 
         center = _median_sorted(history)
         mad = _median_absolute_deviation_sorted(history, center)
@@ -286,9 +534,30 @@ def detect_unusual_spending(rows, minimum_history=3, threshold=3.5):
         pending.append((txn["category"], txn["amount"]))
 
     add_pending_to_history()
+    category_history_counts = {
+        category: len(values)
+        for category, values in sorted(histories.items())
+    }
+    # A category needs strictly more than minimum_history transactions for at
+    # least one transaction to be evaluated against minimum_history earlier rows
+    # (same-day rows do not enter history until the next date).
+    assessed_categories = sorted(
+        category
+        for category in histories
+        if category in assessed_set
+    )
+    insufficient_history_categories = sorted(
+        category
+        for category in histories
+        if category not in assessed_set
+    )
     return {
         "flags": flags,
         "minimum_history": minimum_history,
         "label": "Possible unusual spending only; flags are not confirmed fraud.",
         "sparse_history_message": f"At least {minimum_history} earlier same-category transactions are required before a flag can be considered.",
+        "category_history_counts": category_history_counts,
+        "assessed_categories": assessed_categories,
+        "insufficient_history_categories": insufficient_history_categories,
+        "assessment_complete": bool(assessed_categories) and not insufficient_history_categories,
     }

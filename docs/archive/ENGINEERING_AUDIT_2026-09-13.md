@@ -1,4 +1,6 @@
-# Engineering Audit
+# Engineering Audit (Historical Snapshot — 2026-09-13)
+
+> **Historical Snapshot Notice:** This document records the project's forensic state as of **September 13, 2026** (prior to JWT authentication, password recovery, role-based access control, statement coverage, merchant rules, migrations `001`–`005`, and research consolidation). It is archived solely for M.Tech project history and does **not** represent the current security posture or architecture. See [`../../README.md`](../../README.md) and [`../LOCAL_SETUP_AND_VALIDATION.md`](../LOCAL_SETUP_AND_VALIDATION.md) for the current application documentation.
 
 Date: 2026-09-13
 
