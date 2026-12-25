@@ -1,151 +1,173 @@
 # Expense Intelligence Platform
 
-A full-stack personal-finance application for uploading bank statements, tracking spending, and generating practical insights.
+A full-stack personal-finance application for importing bank statements, tracking confirmed statement coverage, categorizing transactions with transparent provenance, and generating coverage-aware financial analytics.
+
+Architecture: **Streamlit** (`dashboard.py`) -> **FastAPI** (`main.py`) -> **PostgreSQL** (`db.py`, currently hosted on Neon for DEV).
 
 ## Features
 
-- Secure signup and login with bcrypt password hashing
-- CSV and text-based PDF statement upload
-- Automatic transaction categorization for common banking merchants and payment types
-- Dashboard KPIs for balance, income, and expenses
-- Plotly category, distribution, and monthly cashflow charts
-- Date, category, and transaction-description filters
-- Insights for savings, spending ratio, major categories, merchants, weekend spending, and monthly averages
-- CSV exports and account-management controls
+- **Authentication & account isolation:** Signup, login, logout, bcrypt password hashing, expiring HS256 JWT bearer tokens, `token_version` session revocation, Resend-based password recovery, and user-scoped data ownership on every query and mutation.
+- **Read-only Admin Portal:** Database-backed `role` (`user`/`admin`) and `is_active` flags with `GET /me`, aggregate `GET /admin/overview`, and searchable/paginated `GET /admin/users`. Role and activation mutations are not exposed via HTTP.
+- **Multi-format statement ingestion:** `CSV`, `TSV`, `XLS` (`xlrd`), `XLSX` (`openpyxl`), `HTML`/`HTM` tables (`lxml`), and text-based `PDF` statements (`pdfplumber` primary with `pypdf` cross-validation and fallback; 100-page limit; scanned/image-only PDFs rejected).
+- **Preview-first import workflow:** Server-side read-only preview (`preview_only=true`), inline invalid-row correction or explicit exclusion, duplicate-candidate review (suggestions only; repeated legitimate transactions are preserved), **Append** and **Replace** modes, statement-level currency confirmation (`users.account_currency`), and statement coverage confirmation before commit.
+- **Merchant rules & manual categorization:** 19 supported categories (`SUPPORTED_CATEGORIES`), user-scoped saved merchant rules (`user_merchant_rules`), manual categorization review queue (`PUT /transactions/{transaction_id}/category`), forward-only rule editing/deletion (`GET`/`PUT`/`DELETE /merchant-rules`), and provenance-aware categorization explanations (`transaction_explanations.py`).
+- **Statement coverage & zero-transaction periods:** Persistent `user_statement_coverage` intervals recorded from reliable extracted metadata or explicit user confirmation, including confirmed zero-transaction months (`POST /statement-coverage`). Missing/uncovered months remain unknown and are never treated as zero spending.
+- **Coverage-aware analytics & UI:** Overview KPIs, strict 4-column `Recent transactions` and `Transactions` tables/CSV exports, coverage-aware monthly spend averages, Plotly cashflow and category distribution charts (with a wrapping HTML chip legend below the donut chart), coverage-gated 1-month expense forecast, robust median/MAD unusual-spending alerts, and account-management controls.
+- **Isolated academic research:** Experimental LIME, Multinomial Naive Bayes, Logistic Regression, and ARIMA evaluations live under [`research/`](research/README.md) and are **not** production categorization or forecasting features.
 
 ## Technology
 
-- Frontend: Streamlit
-- Backend: FastAPI
-- Database: PostgreSQL
-- Data processing: pandas and pdfplumber
-- Visualization: Plotly
+- **Frontend:** Streamlit (`1.56.0`), Plotly (`6.5.0`)
+- **Backend:** FastAPI (`0.135.3`), Uvicorn (`0.44.0`), Pydantic (`2.13.0`)
+- **Database:** PostgreSQL (`psycopg2-binary==2.9.11`), hosted on Neon in DEV
+- **Security & email:** PyJWT (`>=2.10,<3`), bcrypt, Resend (`2.50.0`)
+- **Data & statement processing:** pandas (`3.0.2`), openpyxl (`>=3.1,<4`), xlrd (`>=2,<3`), lxml (`>=5,<7`), pdfplumber (`0.11.9`), pypdf (`>=5.4,<7`), python-dotenv (`1.2.2`), python-multipart (`0.0.26`), requests (`2.33.1`)
 
 ## Project Structure
 
 ```text
 .
-|-- dashboard.py       # Streamlit frontend
-|-- main.py            # FastAPI backend
-|-- db.py              # PostgreSQL connection helper
-|-- requirements.txt   # Python dependencies
-|-- .env.example       # Environment variable template
-`-- README.md
+|-- dashboard.py                    # Streamlit frontend (theme in .streamlit/config.toml)
+|-- main.py                         # FastAPI backend, API routes, startup readiness validators
+|-- db.py                           # PostgreSQL connection helper (reads DB_* env vars)
+|-- analytics.py                    # Coverage-aware metrics, forecast, and median/MAD anomalies
+|-- statement_parser.py             # CSV/TSV/XLS/XLSX/HTML/PDF parsers and coverage/currency hints
+|-- transaction_explanations.py     # Provenance-aware categorization explanation formatter
+|-- scripts/
+|   |-- migrations/
+|   |   |-- 001_transaction_ownership.py
+|   |   |-- 002_user_roles.py
+|   |   |-- 003_account_currency.py
+|   |   |-- 004_merchant_rules_and_import_metadata.py
+|   |   `-- 005_statement_coverage.py
+|   |-- bootstrap_admin.py          # Interactive first-admin provisioning CLI
+|   `-- evaluate_forecast.py        # CLI forecast comparison (requires explicit --coverage)
+|-- test/                           # Unit, API, AppTest, and opt-in PostgreSQL integration tests
+|-- demo_data/statements/           # Synthetic INR demo statement pack (see README there)
+|-- research/                       # Isolated M.Tech LIME & ARIMA research (not production)
+|-- docs/                           # Setup, validation, and audit documentation
+|-- pytest.ini                      # Defines the opt-in `integration` pytest marker
+|-- requirements.txt                # Runtime dependencies
+|-- requirements-dev.txt            # Runtime + pytest/httpx2 test dependencies
+`-- .env.example                    # Environment variable template (no real values)
 ```
 
-## Configuration
+## Configuration (Environment Variables)
 
-Copy `.env.example` to `.env` and fill in the database values:
+Copy `.env.example` to `.env` for local backend configuration and keep `.env` out of Git. Never place real hostnames, database URLs, credentials, JWT secrets, or API keys in documentation or source control.
 
-```text
-DB_NAME=expense_intelligence_dev
-DB_USER=your_database_user
-DB_PASSWORD=your_database_password
-DB_HOST=your_database_host
-DB_PORT=5432
-DB_SSLMODE=require
-ALLOWED_ORIGINS=http://localhost:8501,http://127.0.0.1:8501
-LOG_LEVEL=INFO
-MAX_UPLOAD_SIZE_MB=10
-MAX_UPLOAD_ROWS=5000
-EXPENSE_API_BASE_URL=http://127.0.0.1:8000
-EXPENSE_DEPLOYMENT_ENV=development
-JWT_SECRET_KEY=replace-with-a-unique-random-secret
-# Generate a strong random JWT secret unique to each deployment.
-JWT_ALGORITHM=HS256
-JWT_EXPIRATION_MINUTES=60
-RESEND_API_KEY=your_resend_api_key
-RESEND_FROM_EMAIL=your_verified_sender@example.com
-PASSWORD_RESET_URL=http://localhost:8501
-```
+| Variable | Used by | Purpose |
+|---|---|---|
+| `DB_NAME` | `db.py` | Required PostgreSQL database name (pooled Neon DEV endpoint may be used for normal app traffic). |
+| `DB_USER` | `db.py` | Required PostgreSQL role name. |
+| `DB_PASSWORD` | `db.py` | Required PostgreSQL password. |
+| `DB_HOST` | `db.py` | Required PostgreSQL host. |
+| `DB_PORT` | `db.py` | Required PostgreSQL port. |
+| `DB_SSLMODE` | `db.py` | TLS mode; defaults to `require` (required for Neon). |
+| `ALLOWED_ORIGINS` | `main.py` | Comma-separated CORS origins allowed to call FastAPI (default: local Streamlit origins on port `8501`). |
+| `LOG_LEVEL` | `main.py` | Application logging level (default: `INFO`). |
+| `MAX_UPLOAD_SIZE_MB` | `main.py`, `dashboard.py` | Maximum uploaded statement file size in MB (default: `10`). |
+| `MAX_UPLOAD_ROWS` | `main.py`, `dashboard.py` | Maximum parsed transaction rows per upload (default: `5000`). |
+| `EXPENSE_API_BASE_URL` | `dashboard.py` | FastAPI base URL read from environment first, then Streamlit secrets (defaults to localhost port `8000` in development; required in production). |
+| `EXPENSE_DEPLOYMENT_ENV` | `dashboard.py` | Deployment mode (`development` or `production`); production fails closed if `EXPENSE_API_BASE_URL` is absent. |
+| `JWT_SECRET_KEY` | `main.py` | Secret key used to sign and verify HS256 bearer tokens; use a unique strong secret per environment. |
+| `JWT_ALGORITHM` | `main.py` | JWT signing algorithm (default: `HS256`). |
+| `JWT_EXPIRATION_MINUTES` | `main.py` | Access token lifetime in minutes (default: `60`). |
+| `RESEND_API_KEY` | `main.py` | Resend API key for password-reset email delivery. |
+| `RESEND_FROM_EMAIL` | `main.py` | Sender address for password-reset emails (verified domain required in production). |
+| `PASSWORD_RESET_URL` | `main.py` | Base Streamlit URL embedded in password-reset links (HTTPS deployment URL in production). |
+| `MIGRATION_DATABASE_URL` | `scripts/migrations/001`–`005` | Explicit PostgreSQL DSN for versioned DDL migrations; scripts do **not** read `.env` or `db.py`. |
+| `ADMIN_BOOTSTRAP_DATABASE_URL` | `scripts/bootstrap_admin.py` | Explicit PostgreSQL DSN for interactive one-time creation of the first active administrator. |
+| `TEST_DATABASE_URL` | `test/*_integration.py` | Explicit PostgreSQL DSN for opt-in isolated-schema integration tests (guarded to local test DB). |
+| `RUN_POSTGRES_INTEGRATION` | `test/*_integration.py` | Opt-in flag enabling PostgreSQL integration tests when set to `1`. |
+| `ALLOW_TEST_DB_DESTRUCTIVE_SETUP` | `test/*_integration.py` | Additional opt-in guard required by the migration/schema integration tests that create and drop temporary test schemas. |
 
-`DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, and `DB_PORT` are required by the backend. Use a separate local database (for example, `expense_intelligence_dev`) and a dedicated local PostgreSQL role; do not point local development at production. Set a strong private `JWT_SECRET_KEY`, `JWT_ALGORITHM`, and `JWT_EXPIRATION_MINUTES` for application use. `MAX_UPLOAD_SIZE_MB` and `MAX_UPLOAD_ROWS` limit CSV and PDF imports. Set `ALLOWED_ORIGINS` to the exact dashboard origin(s). The dashboard uses `EXPENSE_API_BASE_URL` from the environment first, then Streamlit secrets. In development, a missing URL safely defaults to `http://127.0.0.1:8000`; it never falls back to a hosted API. For production, set `EXPENSE_DEPLOYMENT_ENV=production` and explicitly configure `EXPENSE_API_BASE_URL` through the deployment environment or Streamlit secrets. Production startup fails closed if the API URL is absent. For local password recovery, set `RESEND_API_KEY`, an allowed `RESEND_FROM_EMAIL` (the Resend test sender is `onboarding@resend.dev`), and `PASSWORD_RESET_URL=http://localhost:8501`. Production deployments must set `PASSWORD_RESET_URL` to the deployed Streamlit URL, use an appropriate verified sender domain, and supply the API key through the deployment secret manager. Never commit API keys or other credentials.
+## Local Development Setup
 
-## Local Setup
+- **Python version:** **Python 3.11+** is required by the pinned runtime dependencies (`pandas==3.0.2` declares `Requires-Python: >=3.11`; FastAPI and Streamlit declare `>=3.10`). The verified canonical DEV virtual environment (`.venv`) runs **Python 3.11.9**.
+- **Database requirement:** Normal local application execution connects to the existing **Neon-hosted PostgreSQL DEV database** configured via `DB_*` with `DB_SSLMODE=require`. A local PostgreSQL server is **not** required to run FastAPI and Streamlit against Neon DEV.
 
-Python 3.12 is the project's setup target. Confirm dependency compatibility with the full test suite before a release.
-
-On Windows PowerShell:
+On Windows PowerShell (canonical DEV setup):
 
 ```powershell
-py -3.12 -m venv .venv-phase1
-.\.venv-phase1\Scripts\Activate.ps1
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements-dev.txt
 ```
 
-This uses a separate `.venv-phase1` and does not overwrite an existing `.venv`. Install `requirements-dev.txt` for development and testing; it includes runtime requirements.
+Install `requirements-dev.txt` for development and testing (it includes `requirements.txt` plus `pytest` and `httpx2`). On macOS or Linux, create `.venv` with `python3.11 -m venv .venv` and activate via `source .venv/bin/activate`.
 
-Run the non-PostgreSQL tests with a temporary test-only JWT key. Never reuse this value as an application or deployment secret:
+### Running the Application
 
-```powershell
-$env:JWT_SECRET_KEY = "local-test-only-not-for-production"
-Remove-Item Env:RUN_POSTGRES_INTEGRATION -ErrorAction SilentlyContinue
-Remove-Item Env:ALLOW_TEST_DB_DESTRUCTIVE_SETUP -ErrorAction SilentlyContinue
-python -m pytest -q
-```
-
-The tests use synthetic analytics data and mocked authentication database reads; they do not require production credentials or a hosted database. For application startup and endpoint checks, configure a separate local `.env` with a test database before starting the services.
-
-On macOS or Linux:
-
-```bash
-python3.12 -m venv .venv-phase1
-source .venv-phase1/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements-dev.txt
-```
-
-## Running the Application
-
-Start the FastAPI backend:
-
-```bash
-uvicorn main:app --reload
-```
-
-Start the Streamlit dashboard in a second terminal:
-
-```bash
-streamlit run dashboard.py
-```
-
-For a local backend, configure the dashboard before starting Streamlit:
+Start FastAPI in terminal 1:
 
 ```powershell
-$env:EXPENSE_API_BASE_URL = "http://127.0.0.1:8000"
-streamlit run dashboard.py
+.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Configure the backend's `.env` separately from production with a dedicated local database, for example `DB_NAME=expense_intelligence_dev`, `DB_HOST=127.0.0.1`, and credentials for a local PostgreSQL role. Keep `.env` out of source control. The schema migration uses only an explicitly supplied `MIGRATION_DATABASE_URL`; it does not read application `DB_*` settings or `.env`.
-
-### Transaction ownership migration
-
-For a fresh database, startup creates `transactions.user_id` as a non-null integer with a foreign key to `users.id` and `ON DELETE CASCADE`. `CREATE TABLE IF NOT EXISTS` does not retrofit existing tables. Startup checks the current schema and refuses to serve traffic when those ownership constraints are missing; it never applies this data migration automatically.
-
-For a legacy local database, verify the exact target and preserve a backup before proceeding. Set `MIGRATION_DATABASE_URL` explicitly to that separate local development database, then run the versioned migration:
+Start Streamlit in terminal 2:
 
 ```powershell
-$env:MIGRATION_DATABASE_URL = "<explicit URL for the dedicated local development database>"
-python -m scripts.migrations.001_transaction_ownership --schema public
+.\.venv\Scripts\python.exe -m streamlit run dashboard.py --server.address 127.0.0.1 --server.port 8501
 ```
 
-The migration aborts if it finds null owners, orphaned user IDs, or a conflicting foreign key. After it reports success, start the API. Its startup readiness check verifies the non-null integer column and validated cascading foreign key. Do not run the command with production credentials or an ambiguous target.
+In development, Streamlit resolves `EXPENSE_API_BASE_URL` from the environment (or Streamlit secrets) and defaults to `http://127.0.0.1:8000`. In production, set `EXPENSE_DEPLOYMENT_ENV=production` and configure `EXPENSE_API_BASE_URL` explicitly; startup fails closed if it is missing.
 
-### User-role migration and first administrator
+Normal application traffic through `db.py` may use the **pooled Neon endpoint** (with `DB_SSLMODE=require`). Never point local development at a production database.
 
-Fresh schemas created by startup include `users.role` (`TEXT NOT NULL DEFAULT 'user'` with a `user`/`admin` check) and `users.is_active` (`BOOLEAN NOT NULL DEFAULT TRUE`). Existing schemas must receive the separately invoked role migration before the upgraded API can start; startup never applies it automatically. The migration backfills missing role/status values to ordinary active users, rejects unsupported roles or conflicting constraints, and preserves transaction ownership constraints.
+## Database Architecture and Migrations (`001`–`005`)
 
-After verifying the exact database and schema and preserving a backup, run the migration explicitly:
+At startup, `startup_db()` in `main.py` creates only the base tables if absent (`users` with `token_version`, `password_reset_tokens`, and `transactions` plus basic indexes), commits them, and then executes **five fail-closed readiness validators**:
+
+1. `validate_transaction_ownership_schema(conn)` (migration `001`)
+2. `validate_user_role_schema(conn)` (migration `002`)
+3. `validate_account_currency_schema(conn)` (migration `003`)
+4. `validate_merchant_rules_schema(conn)` (migration `004`)
+5. `validate_statement_coverage_schema(conn)` (migration `005`)
+
+Application startup **never** executes versioned migrations automatically. On a fresh or partially migrated database, startup refuses to serve traffic until the required migrations have been run explicitly in order.
+
+### Pooled vs. Direct Neon Connections
+
+- **Pooled endpoint (`DB_*`):** Suitable for normal FastAPI runtime traffic.
+- **Direct (non-pooler) endpoint (`MIGRATION_DATABASE_URL`):** Use the **direct** Neon connection URL (with SSL required) when running DDL migrations `001`–`005`, because migrations acquire `ACCESS EXCLUSIVE` table locks and execute multi-statement transactional DDL with an idle connection. Obtain it from the target Neon branch's connection details (non-pooled option), set `MIGRATION_DATABASE_URL` temporarily in the current shell session only, and remove it immediately afterward.
+
+All five migration scripts require `--schema <schema>`, read only `MIGRATION_DATABASE_URL` from the process environment (they never load `.env` or import `db.py`), run inside a single transaction, and roll back on failure.
+
+### Migration Sequence and Prerequisites
+
+| Order | Module | Prerequisites | Main changes & safeguards |
+|---|---|---|---|
+| `001` | `scripts.migrations.001_transaction_ownership` | Base `users.id` and `transactions.user_id` (`INTEGER`) | Locks tables, rejects NULL or orphaned `user_id` rows, enforces `NOT NULL` and validated `ON DELETE CASCADE` FK (`fk_transactions_user_id_users`). |
+| `002` | `scripts.migrations.002_user_roles` | Base `users` table with `users.token_version` (`INTEGER NOT NULL`) | Adds `users.role` (`TEXT NOT NULL DEFAULT 'user'`, check `user`/`admin`) and `users.is_active` (`BOOLEAN NOT NULL DEFAULT TRUE`), validates existing values, increments `token_version` when adding columns so existing JWTs are invalidated. |
+| `003` | `scripts.migrations.003_account_currency` | Base `users`/`transactions` + migrations `001` and `002` | Adds nullable `users.account_currency` (`DEFAULT 'INR'` for new rows) and validated check `account_currency IS NULL OR account_currency = 'INR'`. Recognizes equivalent `NOT VALID` constraints and validates them in place. Leaves existing historical users `NULL` without backfilling or modifying transactions. |
+| `004` | `scripts.migrations.004_merchant_rules_and_import_metadata` | Base tables + migrations `001`, `002`, and `003` | Adds `transactions.source_transaction_id`, `normalized_merchant`, `needs_categorization` (`BOOLEAN NOT NULL DEFAULT FALSE`), and `categorization_source` (checked against `keyword_rule`, `merchant_rule`, `manual`, `fallback`, or `NULL`). Creates `user_merchant_rules` (`id`, `user_id` cascading FK, `normalized_merchant`, `display_merchant`, `category` restricted to the 19 supported categories, `created_at`, unique `(user_id, normalized_merchant)`). Flags existing `Others`/NULL/blank rows `needs_categorization = TRUE` without changing historical `category` or `categorization_source`. Does **not** create `user_import_batches` or `currency_code`. |
+| `005` | `scripts.migrations.005_statement_coverage` | Base tables + migrations `001`, `002`, `003`, and `004` | Creates `user_statement_coverage` (`id`, `user_id` cascading FK, `period_start`, `period_end`, `source` checked against `extracted_metadata`/`user_confirmed`, `created_at`, check `period_end >= period_start`). Never infers coverage from existing transaction dates. |
+
+Run against the verified target schema in sequence (after verifying the target endpoint and backing up existing data):
 
 ```powershell
-$env:MIGRATION_DATABASE_URL = "<explicit reviewed database URL>"
-python -m scripts.migrations.002_user_roles --schema public
+$env:MIGRATION_DATABASE_URL = "<direct non-pooler PostgreSQL URL for the verified target database>"
+.\.venv\Scripts\python.exe -m scripts.migrations.001_transaction_ownership --schema public
+.\.venv\Scripts\python.exe -m scripts.migrations.002_user_roles --schema public
+.\.venv\Scripts\python.exe -m scripts.migrations.003_account_currency --schema public
+.\.venv\Scripts\python.exe -m scripts.migrations.004_merchant_rules_and_import_metadata --schema public
+.\.venv\Scripts\python.exe -m scripts.migrations.005_statement_coverage --schema public
+Remove-Item Env:MIGRATION_DATABASE_URL -ErrorAction SilentlyContinue
 ```
 
-The initial administrator is created only by an operator running the bootstrap CLI after the migration. It requires a separately explicit `ADMIN_BOOTSTRAP_DATABASE_URL`, prompts interactively for name/email and twice for a 12+ character password, and refuses to create an account when an active administrator already exists. No default account or password exists; the command is not part of startup or signup.
+### First Administrator Bootstrap
 
-`GET /me` returns the current user's safe profile and database-backed role. `GET /admin/overview` returns aggregate counts only, and `GET /admin/users` provides a searchable, paginated account listing. Both `/admin/*` endpoints enforce administrator authorization in the API. The Admin Portal is read-only in this phase; role and activation mutations are not exposed through HTTP.
+No default administrator account or password exists. After migrations complete, an operator can provision the first active admin interactively using `ADMIN_BOOTSTRAP_DATABASE_URL` (separate from `.env` and startup):
+
+```powershell
+$env:ADMIN_BOOTSTRAP_DATABASE_URL = "<explicit PostgreSQL URL for the verified target database>"
+.\.venv\Scripts\python.exe -m scripts.bootstrap_admin --schema public
+Remove-Item Env:ADMIN_BOOTSTRAP_DATABASE_URL -ErrorAction SilentlyContinue
+```
+
+The CLI prompts for name, email, and twice for a 12+ character password, and refuses to run if an active administrator already exists.
 
 ## API Endpoints
 
@@ -157,28 +179,36 @@ POST   /logout
 GET    /me
 GET    /admin/overview
 GET    /admin/users
+POST   /forgot-password
+POST   /reset-password
 POST   /upload
+GET    /statement-coverage
+POST   /statement-coverage
 DELETE /delete-transactions
 DELETE /delete-account
 GET    /summary
 GET    /transactions
+PUT    /transactions/{transaction_id}/category
+GET    /merchant-rules
+PUT    /merchant-rules/{rule_id}
+DELETE /merchant-rules/{rule_id}
 GET    /category-breakdown
 GET    /monthly-trend
 GET    /insights
+GET    /dashboard-overview
 GET    /forecast
 GET    /anomalies
 GET    /research-evaluation
 ```
 
-## Upload Format
+## Upload Format, Import Workflow, and Categorization
 
-CSV files must include the following columns:
+Supported statement formats:
 
-```text
-date,description,amount
-```
+- **Tabular exports (`statement_parser.py`):** `CSV`, `TSV`, `XLS` (`xlrd`), `XLSX` (`openpyxl`), and `HTML`/`HTM` tables (`lxml`).
+- **Text-based PDFs:** Parsed via `pdfplumber` with `pypdf` page-completeness cross-checks and text fallback (100-page limit; scanned/image-only and partially unreadable PDFs are rejected before database mutation).
 
-Example:
+Basic CSV columns (common Indian statement aliases such as `Transaction Date`, `Narration`, `Debit`, `Credit`, `Withdrawal`, `Deposit`, `Dr/Cr`, and reference columns are also recognized):
 
 ```csv
 Date,Description,Amount
@@ -187,22 +217,65 @@ Date,Description,Amount
 2026-01-03,Groceries,-450
 ```
 
-PDF extraction supports text-based statements. Scanned or image-only PDFs need OCR before they can be imported reliably. Each successful upload replaces the current user's transaction data; the dashboard states this before processing. Invalid CSV rows and recognized PDF rows with invalid dates are skipped and counted in the result. Empty or fully invalid uploads are rejected before existing data is replaced.
+Import workflow in `Import Statements` (`POST /upload`):
 
-## Data Management
+1. **Read-only preview (`preview_only=true`):** Validates server-side without modifying database rows and reports detected, valid, invalid, corrected, excluded, and accepted counts plus income/expense totals computed strictly from accepted rows.
+2. **Invalid-row review:** Allows inline correction of date, description, or amount, or explicit exclusion of individual invalid rows (`confirm_exclusions=true`). The server independently revalidates every submitted correction.
+3. **Duplicate-candidate review:** Flags potential intra-file and existing-account matches (in Append mode) as suggestions only; legitimate repeated purchases remain included unless explicitly excluded.
+4. **Append and Replace modes:** Append (default) preserves existing transactions and extends coverage. Replace removes only the authenticated user's existing transactions after explicit confirmation (`confirm_replace=true`), updating transactions and statement coverage atomically in one transaction.
+5. **Currency confirmation:** Statement currency hints use only statement-level evidence (headers, explicit currency column, or PDF metadata header lines). New accounts default to `users.account_currency = 'INR'`; legacy `NULL` accounts require explicit user confirmation before committing INR imports. Foreign-currency statements are rejected without conversion.
+6. **Statement coverage confirmation:** Uses an extracted statement period only when detection is reliable (for example, explicit PDF header metadata); otherwise requires explicit start and end dates covering all accepted rows. Coverage and transaction mutations commit atomically. Zero-transaction covered months can be confirmed separately via `POST /statement-coverage`.
 
-- Deleting transactions removes only the current user's transaction data.
-- Deleting an account removes the account and its associated transactions.
-- The backend ensures the required database tables and transaction index exist at startup.
+Categorization, merchant rules, and provenance explanations:
 
-## Authentication and research analytics
+- **Priority order:** (1) user-specific saved merchant rule (`user_merchant_rules`), (2) deterministic keyword rules, (3) `Others` fallback (sets `needs_categorization = TRUE`).
+- **Manual review & forward-only rules:** The `Transactions` page lists uncategorized items for manual assignment across all 19 `SUPPORTED_CATEGORIES`, with optional *Remember this merchant* and *Apply to matching uncategorized transactions* actions (never overwriting already categorized rows silently). Editing or deleting saved rules in `Settings` affects future imports only and does not recategorize historical transactions.
+- **Provenance explanations:** `GET /transactions` includes an additive `categorization_explanation` derived by `transaction_explanations.py` from recorded `categorization_source` (`merchant_rule`, `manual`, `keyword_rule`, or `fallback`). Historical rows with `NULL` provenance or mismatched current rules report an unavailable explanation rather than inventing provenance. Both `Overview` (`Recent transactions`) and `Transactions` keep a strict 4-column table, and both CSV exports exclude internal IDs, review flags, and explanation fields.
+- **Deferred item:** Database-backed import-batch history (`user_import_batches`), file-hash deduplication, and batch undo are **not** part of migration `004` or the current import workflow.
 
-Login issues a signed, expiring HS256 bearer token. Protected requests derive the account ID from the token; client-supplied account IDs are not used for authorization. Password recovery uses Resend to send a 15-minute reset link. The forgot-password response is the same for existing and unknown email addresses, and each reset attempt is committed before email delivery so a provider failure still enforces the 15-minute cooldown. If delivery fails, the attempted token is marked unusable while any previously valid link is preserved. Reset tokens are stored as SHA-256 hashes and claimed atomically; successful resets hash the new password and increment `token_version`, invalidating existing sessions. Configure `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, and `PASSWORD_RESET_URL` on the backend. Local links use `http://localhost:8501`; production must use the deployed Streamlit URL over HTTPS and a sender from a verified Resend domain.
+Limitations: Scanned/image-only PDFs and OCR are unsupported. No bank-specific statement layout is guaranteed.
 
-The dashboard includes an explainable one-month expense forecast. It aggregates negative transaction amounts by calendar month, fills missing months with zero, and forecasts with the mean of up to the latest three months. The last-observed-month baseline is shown alongside chronological rolling-origin MAE/RMSE for both methods; every backtest prediction uses only months before its target. A forecast needs at least three calendar months; evaluation metrics require at least two held-out months and are withheld otherwise. The database does not store currency, so outputs are labeled in imported amount units. This small-sample estimate has no confidence interval or accuracy guarantee.
+## Authentication, Analytics, and Academic Research
 
-Possible unusual transactions are flagged against the same user's earlier category transactions using a robust median/MAD rule. A category needs at least three earlier transactions; explanations report the sample size, median, MAD, and the threshold used. Flags are indicators for review, not fraud findings. Pure analytics tests use synthetic examples in `test/test_analytics.py` and require no hosted credentials.
+- **Authentication & recovery:** Login issues signed HS256 bearer tokens; protected endpoints derive the user ID exclusively from the verified token. Password recovery sends a 15-minute reset link via Resend, stores SHA-256 token hashes, enforces cooldown even on delivery failure, and increments `token_version` upon successful reset to invalidate prior sessions.
+- **Currency display:** Outputs use the persisted `users.account_currency` (`INR` when confirmed, `units` when `NULL`). No currency conversion is performed.
+- **Coverage-aware monthly averages:** `Average monthly spend` in Overview insights averages expenses across **complete covered months** (counting confirmed zero-transaction complete months as `0.0`), while excluding uncovered and partial months.
+- **Coverage-gated forecasting (`analytics.py`):** `monthly_spending_forecast()` requires explicit `coverage_intervals` and **never** infers coverage from transaction dates. Uncovered months remain unknown (not zero), and partial months do not count as complete. A 1-month forecast (mean of the trailing 3 consecutive complete covered months) requires at least 3 consecutive complete covered months; chronological rolling-origin MAE/RMSE vs. the last-observed-month baseline requires at least 2 held-out periods. Outputs carry no confidence interval or accuracy guarantee.
+- **Unusual-spending alerts (`analytics.py`):** `detect_unusual_spending()` compares each expense against earlier same-category expenses using a robust median/MAD rule (`minimum_history=3`, `threshold=3.5`). Results are review indicators, not fraud findings.
+- **Academic research separation (`research/`):** The `Research` tab (`GET /research-evaluation`) returns synthetic evaluation data only. Separate M.Tech experiments comparing Multinomial Naive Bayes, Logistic Regression, mask-disjoint LIME perturbation evaluation, and rolling-origin ARIMA forecasting reside in [`research/`](research/README.md). **LIME and ARIMA are not production features** and their optional packages (`scikit-learn`, `lime`, `statsmodels`, `scipy`) are intentionally excluded from `requirements.txt`.
 
-The authenticated Research tab preserves the original 57-description comparison as a rule-vocabulary coverage check and adds a separately authored synthetic challenge set of 38 labeled descriptions (two per supported category) whose wording avoids the current rule terms. Both are compared with a standard-library multinomial Naive Bayes comparator trained on the fixed 19-example training set. The anomaly evaluation uses 26 synthetic transactions and 10 manually labeled targets; 8 targets have sufficient history for precision/recall/F1, while 2 sparse-history cases are reported as unassessable. The anomaly cases include zero/nonzero MAD, borderline and moderate amounts, and a labeled false alarm. These synthetic results do not estimate performance on real statements. The `/research-evaluation` endpoint returns synthetic results only and does not score account transactions. Focused tests are in `test/test_research_evaluation.py`.
+### Forecast Evaluation CLI
 
-To reproduce the rolling-origin comparison on a local export with `date` and signed `amount` columns, run `python scripts/evaluate_forecast.py path/to/transactions.csv`. Invalid rows are skipped; the script emits the next-month estimate and held-out model/baseline MAE and RMSE as JSON.
+`scripts/evaluate_forecast.py` requires at least one explicit `--coverage START:END` interval (`YYYY-MM-DD:YYYY-MM-DD`). Statement coverage is **never** inferred from transaction dates. Repeat `--coverage` for multiple non-contiguous periods.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\evaluate_forecast.py path\to\transactions.csv --coverage 2026-08-01:2026-11-30
+```
+
+The input CSV must contain `date` and signed `amount` columns (expenses negative); invalid rows are skipped and JSON forecast/evaluation output is printed to stdout.
+
+## Automated Testing
+
+See [`docs/LOCAL_SETUP_AND_VALIDATION.md`](docs/LOCAL_SETUP_AND_VALIDATION.md) for the complete validation record.
+
+Run the non-PostgreSQL safe test suite (excluding `integration`-marked tests defined in `pytest.ini`):
+
+```powershell
+$env:JWT_SECRET_KEY = "local-test-only-not-for-production"
+Remove-Item Env:RUN_POSTGRES_INTEGRATION -ErrorAction SilentlyContinue
+Remove-Item Env:ALLOW_TEST_DB_DESTRUCTIVE_SETUP -ErrorAction SilentlyContinue
+.\.venv\Scripts\python.exe -m pytest -m "not integration" -q
+```
+
+Recorded test results (kept separate because they were executed in separate runs):
+
+- **Latest non-PostgreSQL safe suite (Phase 9D.5):** `387 passed, 2 skipped, 44 deselected, 3 warnings` (pre-existing `DeprecationWarning` entries from `starlette/testclient.py`, `main.py` `@app.on_event("startup")`, and `fastapi/applications.py`).
+- **PostgreSQL integration suite (earlier recorded run, not rerun in Phase 9D.5):** `44 passed` across the five `*_integration.py` modules against an isolated local PostgreSQL test database.
+
+The two runs are separate results; the full 431 passed count was not executed in a single run. Optional research tests requiring `scikit-learn`, `lime`, or `statsmodels` skip cleanly when run in `.venv` without those research packages; see [`research/README.md`](research/README.md).
+
+## Demo Data and Documentation
+
+- Synthetic INR demonstration statements and preview-only samples: [`demo_data/statements/README.md`](demo_data/statements/README.md) (no real data, no passwords stored).
+- Local setup and validation details: [`docs/LOCAL_SETUP_AND_VALIDATION.md`](docs/LOCAL_SETUP_AND_VALIDATION.md).
+- Academic research consolidation and reproduction notes: [`research/README.md`](research/README.md).

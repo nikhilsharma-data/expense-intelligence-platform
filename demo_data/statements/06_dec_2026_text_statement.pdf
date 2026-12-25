@@ -1,0 +1,57 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 553 >>
+stream
+BT /F1 10 Tf 36 756 Td
+(Fictional Bank of India - Synthetic Demo Statement) Tj 0 -16 Td
+(Account Holder: Aarav Kulkarni \(Fictional\)) Tj 0 -16 Td
+(Statement Period: 01/12/2026 to 31/12/2026) Tj 0 -16 Td
+(Account Currency: INR) Tj 0 -16 Td
+(01/12/2026 SALARY ACME TECHNOLOGIES 95,000.00\(Cr\) 145,000.00\(Cr\)) Tj 0 -16 Td
+(02/12/2026 HOUSE RENT GREENWOOD APTS 22,000.00\(Dr\) 123,000.00\(Cr\)) Tj 0 -16 Td
+(06/12/2026 ZOMATO DINNER 680.00\(Dr\) 122,320.00\(Cr\)) Tj 0 -16 Td
+(10/12/2026 INDIAN OIL PETROL 2,500.00\(Dr\) 119,820.00\(Cr\)) Tj 0 -16 Td
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 242 >>
+stream
+BT /F1 10 Tf 36 756 Td
+(14/12/2026 APOLLO PHARMACY 820.00\(Dr\) 119,000.00\(Cr\)) Tj 0 -16 Td
+(19/12/2026 SPOTIFY SUBSCRIPTION 119.00\(Dr\) 118,881.00\(Cr\)) Tj 0 -16 Td
+(27/12/2026 ZERODHA SIP 10,000.00\(Dr\) 108,881.00\(Cr\)) Tj 0 -16 Td
+ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000127 00000 n 
+0000000197 00000 n 
+0000000323 00000 n 
+0000000927 00000 n 
+0000001053 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1346
+%%EOF

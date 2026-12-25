@@ -19,3 +19,4 @@ Thumbs.db
 
 #pdf file
 *.pdf
+!demo_data/statements/06_dec_2026_text_statement.pdf
