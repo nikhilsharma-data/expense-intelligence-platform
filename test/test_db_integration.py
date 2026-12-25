@@ -136,7 +136,9 @@ def test_schema():
                     id SERIAL PRIMARY KEY,
                     name TEXT NOT NULL,
                     email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL
+                    password_hash TEXT NOT NULL,
+                    account_currency TEXT NULL DEFAULT 'INR'
+                        CHECK (account_currency IS NULL OR account_currency = 'INR')
                 )
                 """
             )
@@ -148,7 +150,43 @@ def test_schema():
                     date DATE,
                     description TEXT,
                     category TEXT,
-                    amount NUMERIC
+                    amount NUMERIC,
+                    source_transaction_id TEXT NULL,
+                    normalized_merchant TEXT NULL,
+                    needs_categorization BOOLEAN NOT NULL DEFAULT FALSE,
+                    categorization_source TEXT NULL
+                        CHECK (categorization_source IS NULL OR categorization_source IN ('keyword_rule', 'merchant_rule', 'manual', 'fallback'))
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE user_merchant_rules (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    normalized_merchant TEXT NOT NULL CHECK (btrim(normalized_merchant) <> ''),
+                    display_merchant TEXT NOT NULL CHECK (btrim(display_merchant) <> ''),
+                    category TEXT NOT NULL CHECK (category IN (
+                        'Income', 'Rent', 'Food', 'Groceries', 'Transport', 'Fuel',
+                        'Utilities', 'Healthcare', 'Insurance', 'Investments', 'Subscriptions',
+                        'Shopping', 'EMI & Loans', 'Credit Card Payment', 'Cash Withdrawal',
+                        'Vehicle', 'Transfers', 'Bank Charges', 'Others'
+                    )),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    CONSTRAINT user_merchant_rules_user_merchant_key UNIQUE (user_id, normalized_merchant)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE user_statement_coverage (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    period_start DATE NOT NULL,
+                    period_end DATE NOT NULL,
+                    source TEXT NOT NULL CHECK (source IN ('extracted_metadata', 'user_confirmed')),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    CHECK (period_end >= period_start)
                 )
                 """
             )
@@ -171,13 +209,15 @@ def test_schema():
 
                 # RESTRICT is PostgreSQL's default: any unexpected contents or
                 # dependencies outside this schema abort the transaction.
+                cur.execute(f'DROP TABLE IF EXISTS "{schema}".user_statement_coverage')
+                cur.execute(f'DROP TABLE IF EXISTS "{schema}".user_merchant_rules')
                 cur.execute(f'DROP TABLE IF EXISTS "{schema}".transactions')
                 cur.execute(f'DROP TABLE IF EXISTS "{schema}".users')
                 cur.execute(
                     "SELECT proname FROM pg_proc "
                     "JOIN pg_namespace ON pg_namespace.oid = pg_proc.pronamespace "
                     "WHERE nspname = %s "
-                    "AND proname ~ '^fail_(insert|user_delete)_[0-9a-f]{32}$'",
+                    "AND proname ~ '^fail_(insert|user_delete|rule_upsert)_[0-9a-f]{32}$'",
                     (schema,),
                 )
                 for (function_name,) in cur.fetchall():
@@ -290,7 +330,18 @@ def test_upload_failure_restores_committed_rows(test_schema, seeded_users):
     ).encode()
     try:
         with pytest.raises(HTTPException) as error:
-            asyncio.run(main.upload_file(user_id, _upload(csv_data), (upload_conn, upload_cur)))
+            asyncio.run(
+                main.upload_file(
+                    user_id,
+                    _upload(csv_data),
+                    (upload_conn, upload_cur),
+                    mode="replace",
+                    confirm_replace=True,
+                    confirm_inr=True,
+                    coverage_start="2026-02-01",
+                    coverage_end="2026-02-28",
+                )
+            )
         assert error.value.status_code == 500
         observer = _connect(schema)
         try:
@@ -433,5 +484,206 @@ def test_fixture_schema_has_cascade_foreign_key_and_enforces_it(test_schema, see
                 assert cur.fetchone()[0] == 0
         finally:
             observer.close()
+    finally:
+        conn.close()
+
+
+def _install_rule_upsert_failure(schema):
+    conn = _connect(schema)
+    function = f"fail_rule_upsert_{uuid.uuid4().hex}"
+    trigger = f"fail_rule_upsert_{uuid.uuid4().hex}"
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'injected integration rule upsert failure';
+            END
+            $$
+            """
+        )
+        cur.execute(
+            f"CREATE TRIGGER {trigger} BEFORE INSERT ON user_merchant_rules "
+            f"FOR EACH ROW EXECUTE FUNCTION {function}()"
+        )
+    conn.commit()
+    conn.close()
+    return function, trigger
+
+
+def test_manual_category_update_rolls_back_atomically_on_rule_upsert_failure(
+    test_schema, seeded_users
+):
+    schema = test_schema
+    user_id, other_id, suffix = seeded_users
+    seed = _connect(schema)
+    try:
+        with seed.cursor() as cur:
+            cur.execute(
+                "INSERT INTO transactions (user_id, date, description, category, amount, needs_categorization) "
+                "VALUES (%s, %s, %s, 'Others', -40, TRUE) RETURNING id",
+                (user_id, date(2026, 2, 1), f"Alpha Bistro {suffix}"),
+            )
+            tx_id = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO transactions (user_id, date, description, category, amount, needs_categorization) "
+                "VALUES (%s, %s, %s, 'Others', -50, TRUE)",
+                (other_id, date(2026, 2, 2), f"Alpha Bistro {suffix}"),
+            )
+        seed.commit()
+    finally:
+        seed.close()
+
+    function, trigger = _install_rule_upsert_failure(schema)
+    handler_conn = _connect(schema)
+    try:
+        with pytest.raises(HTTPException) as error:
+            main.update_transaction_category(
+                tx_id,
+                main.CategoryUpdateRequest(
+                    category="Food",
+                    remember_merchant=True,
+                    apply_to_matching=True,
+                ),
+                user_id=user_id,
+                db=(handler_conn, handler_conn.cursor()),
+            )
+        assert error.value.status_code == 500
+        observer = _connect(schema)
+        try:
+            with observer.cursor() as cur:
+                cur.execute(
+                    "SELECT category, needs_categorization, categorization_source "
+                    "FROM transactions WHERE id = %s",
+                    (tx_id,),
+                )
+                assert cur.fetchone() == ("Others", True, None)
+                cur.execute(
+                    "SELECT count(*) FROM user_merchant_rules WHERE user_id = %s",
+                    (user_id,),
+                )
+                assert cur.fetchone()[0] == 0
+                cur.execute(
+                    "SELECT category, needs_categorization FROM transactions WHERE user_id = %s AND description = %s",
+                    (other_id, f"Alpha Bistro {suffix}"),
+                )
+                assert cur.fetchone() == ("Others", True)
+        finally:
+            observer.close()
+    finally:
+        handler_conn.close()
+        _remove_trigger_objects(schema, function, trigger, "user_merchant_rules")
+
+
+def test_manual_category_row_locking_isolation_and_forward_only_rules(
+    test_schema, seeded_users
+):
+    schema = test_schema
+    user_id, other_id, suffix = seeded_users
+    seed = _connect(schema)
+    try:
+        with seed.cursor() as cur:
+            cur.execute(
+                "INSERT INTO transactions (user_id, date, description, category, amount, needs_categorization) "
+                "VALUES (%s, %s, %s, 'Others', -40, TRUE) RETURNING id",
+                (user_id, date(2026, 2, 1), f"Alpha Bistro {suffix}"),
+            )
+            tx_one = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO transactions (user_id, date, description, category, amount, needs_categorization) "
+                "VALUES (%s, %s, %s, 'Others', -45, TRUE) RETURNING id",
+                (user_id, date(2026, 2, 2), f"UPI/ALPHA BISTRO {suffix}/1234567890"),
+            )
+            tx_two = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO transactions (user_id, date, description, category, amount, needs_categorization) "
+                "VALUES (%s, %s, %s, 'Shopping', -60, FALSE) RETURNING id",
+                (user_id, date(2026, 2, 3), f"Alpha Bistro {suffix}"),
+            )
+            already_cat = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO transactions (user_id, date, description, category, amount, needs_categorization) "
+                "VALUES (%s, %s, %s, 'Others', -70, TRUE) RETURNING id",
+                (other_id, date(2026, 2, 4), f"Alpha Bistro {suffix}"),
+            )
+            other_tx = cur.fetchone()[0]
+        seed.commit()
+    finally:
+        seed.close()
+
+    # Cross-user update fails with 404.
+    conn = _connect(schema)
+    try:
+        with pytest.raises(HTTPException) as not_found:
+            main.update_transaction_category(
+                other_tx,
+                main.CategoryUpdateRequest(category="Food"),
+                user_id=user_id,
+                db=(conn, conn.cursor()),
+            )
+        assert not_found.value.status_code == 404
+    finally:
+        conn.close()
+
+    # Real FOR UPDATE row lock check: lock tx_one in locker, verify NOWAIT fails in contender.
+    locker = _connect(schema)
+    contender = _connect(schema)
+    try:
+        with locker.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM transactions WHERE id = %s AND user_id = %s FOR UPDATE",
+                (tx_one, user_id),
+            )
+            assert cur.fetchone() == (tx_one,)
+        with contender.cursor() as cur:
+            with pytest.raises(psycopg2.errors.LockNotAvailable):
+                cur.execute(
+                    "SELECT id FROM transactions WHERE id = %s FOR UPDATE NOWAIT",
+                    (tx_one,),
+                )
+        contender.rollback()
+        locker.rollback()
+    finally:
+        contender.close()
+        locker.close()
+
+    # Apply to matching updates only eligible rows for user_id and saves rule.
+    conn = _connect(schema)
+    try:
+        result = main.update_transaction_category(
+            tx_one,
+            main.CategoryUpdateRequest(
+                category="Food", remember_merchant=True, apply_to_matching=True
+            ),
+            user_id=user_id,
+            db=(conn, conn.cursor()),
+        )
+        assert result["transactions_updated"] == 2
+        assert result["merchant_rule_saved"] is True
+        rules = main.list_merchant_rules(user_id=user_id, db=(conn, conn.cursor()))
+        assert len(rules) == 1
+        rule_id = rules[0]["id"]
+    finally:
+        conn.close()
+
+    # Verify already-categorized row and other user's row are unchanged, and deleting rule is forward-only.
+    conn = _connect(schema)
+    try:
+        with pytest.raises(HTTPException) as cross_rule:
+            main.delete_merchant_rule(rule_id, user_id=other_id, db=(conn, conn.cursor()))
+        assert cross_rule.value.status_code == 404
+        main.delete_merchant_rule(rule_id, user_id=user_id, db=(conn, conn.cursor()))
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, category, needs_categorization, categorization_source "
+                "FROM transactions WHERE id IN (%s, %s, %s, %s) ORDER BY id",
+                (tx_one, tx_two, already_cat, other_tx),
+            )
+            assert cur.fetchall() == [
+                (tx_one, "Food", False, "manual"),
+                (tx_two, "Food", False, "manual"),
+                (already_cat, "Shopping", False, None),
+                (other_tx, "Others", True, None),
+            ]
     finally:
         conn.close()

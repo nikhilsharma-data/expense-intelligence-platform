@@ -1,5 +1,8 @@
 """Explicit, transactional migration for account role and activation state.
 
+When either role column is first added, token_version is incremented for each
+user so existing access tokens are invalidated and users must sign in again.
+
 Run only after selecting the intended database and schema explicitly:
     MIGRATION_DATABASE_URL=... python -m scripts.migrations.002_user_roles --schema public
 
