@@ -1,5 +1,14 @@
+from pathlib import Path
+import sys
+
+_RESEARCH_DIR = Path(__file__).resolve().parents[1]
+_REPO_ROOT = _RESEARCH_DIR.parent
+for _path in (str(_REPO_ROOT), str(_RESEARCH_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
 from main import categorize
-from research_evaluation import (
+from research.research_evaluation import (
     CATEGORIZATION_DATA,
     CATEGORIZATION_INDEPENDENT_DATA,
     CATEGORIES,

@@ -1,13 +1,14 @@
 import hashlib
 from html import escape
+import json
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from functools import lru_cache
 from math import isfinite
 import os
 import re
 import secrets
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from typing import Annotated, List, Optional
@@ -15,19 +16,32 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import bcrypt
 import jwt
-import pandas as pd
 import pdfplumber
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from pypdf import PdfReader
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from psycopg2.extras import execute_values
 
 import resend
 
 from db import get_db_connection
-from analytics import detect_unusual_spending, monthly_spending_forecast
-from research_evaluation import evaluate_anomaly_detection, evaluate_categorization
+from analytics import (
+    detect_unusual_spending,
+    monthly_spending_forecast,
+    summarize_statement_coverage,
+)
+from transaction_explanations import build_transaction_categorization_explanation
+from statement_parser import (
+    StatementParseError,
+    StatementParseResult,
+    currency_hint,
+    extract_statement_period,
+    parse_indian_amount,
+    parse_indian_date,
+    parse_statement_file,
+)
 
 # -------------------------------
 # Configuration
@@ -47,6 +61,7 @@ MAX_UPLOAD_SIZE_BYTES = (
     int(os.getenv("MAX_UPLOAD_SIZE_MB", "10")) * 1024 * 1024
 )
 MAX_UPLOAD_ROWS = int(os.getenv("MAX_UPLOAD_ROWS", "5000"))
+MAX_PDF_PAGES = 100
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
@@ -121,10 +136,33 @@ class LoginResponse(BaseModel):
     access_token: str
 
 
-class TransactionOut(BaseModel):
+class OverviewTransactionOut(BaseModel):
     date: str
     description: str
     amount: float
+    category: str
+
+
+class TransactionOut(OverviewTransactionOut):
+    id: Optional[int] = None
+    needs_categorization: bool = False
+    categorization_explanation: Optional[dict] = None
+
+
+class CategoryUpdateRequest(BaseModel):
+    category: str
+    remember_merchant: bool = False
+    apply_to_matching: bool = False
+
+
+class MerchantRuleUpdateRequest(BaseModel):
+    category: str
+
+
+class MerchantRuleOut(BaseModel):
+    id: int
+    merchant: str
+    normalized_merchant: str
     category: str
 
 
@@ -149,8 +187,33 @@ class UploadResponse(BaseModel):
     status: str
     rows_loaded: Optional[int] = None
     rows_skipped: Optional[int] = None
+    rows_detected: Optional[int] = None
+    rows_valid: Optional[int] = None
+    rows_invalid: Optional[int] = None
+    rows_corrected: Optional[int] = None
+    rows_excluded: Optional[int] = None
+    rows_accepted: Optional[int] = None
+    total_income: Optional[float] = None
+    total_expenses: Optional[float] = None
+    existing_transactions: Optional[int] = None
+    account_currency: Optional[str] = None
+    currency_persisted: Optional[bool] = None
+    source_currency_hint: Optional[str] = None
+    currency_confirmation_required: Optional[bool] = None
+    invalid_rows: Optional[List[dict]] = None
+    duplicate_candidates: Optional[List[dict]] = None
+    statement_period_start: Optional[str] = None
+    statement_period_end: Optional[str] = None
+    statement_period_source: Optional[str] = None
+    coverage_recorded: Optional[bool] = None
     preview: Optional[str] = None
     transactions: Optional[List[dict]] = None
+
+
+class StatementCoverageCreateRequest(BaseModel):
+    period_start: date
+    period_end: date
+    confirm_zero_transactions: bool = False
 
 
 class InsightResponse(BaseModel):
@@ -162,6 +225,7 @@ class DashboardTrendOut(BaseModel):
     total: float
     income: float
     expenses: float
+    coverage_status: Optional[str] = None
 
 
 class DashboardOverviewOut(BaseModel):
@@ -169,12 +233,14 @@ class DashboardOverviewOut(BaseModel):
     categories: List[CategoryOut]
     trend: List[DashboardTrendOut]
     insights: InsightResponse
-    transactions: List[TransactionOut]
+    transactions: List[OverviewTransactionOut]
     transactions_total: int
     available_categories: List[str]
+    needs_categorization_count: int = 0
+    account_currency: Optional[str] = None
+    coverage: dict = Field(default_factory=dict)
     forecast: dict
     anomalies: dict
-    research_evaluation: dict
 
 
 class MeOut(BaseModel):
@@ -332,12 +398,13 @@ def validate_user_role_schema(conn):
             FROM information_schema.columns
             WHERE table_schema = current_schema()
               AND table_name = 'users'
-              AND column_name IN ('role', 'is_active')
+              AND column_name IN ('role', 'is_active', 'token_version')
             """
         )
         columns = {row[0]: row[1:] for row in cur.fetchall()}
         role = columns.get("role")
         active = columns.get("is_active")
+        token_version = columns.get("token_version")
         role_default = re.sub(r"\s+|::text|[()']", "", str(role[2]).lower()) if role else ""
         active_default = re.sub(r"\s+|::boolean|[()]", "", str(active[2]).lower()) if active else ""
         if role is None or role[0] != "NO" or role[1] != "text" or role_default != "user":
@@ -348,6 +415,11 @@ def validate_user_role_schema(conn):
         if active is None or active[0] != "NO" or active[1] != "boolean" or active_default != "true":
             raise RuntimeError(
                 "Database schema requires users.is_active as non-null BOOLEAN with a true default. "
+                "Apply the user-role migration before startup."
+            )
+        if token_version is None or token_version[0] != "NO" or token_version[1] != "integer":
+            raise RuntimeError(
+                "Database schema requires users.token_version as non-null INTEGER. "
                 "Apply the user-role migration before startup."
             )
 
@@ -384,6 +456,479 @@ def validate_user_role_schema(conn):
         )
     if any(not equivalent_role_check(row[0]) for row in role_constraints):
         raise RuntimeError("Database schema has a conflicting users.role constraint.")
+
+
+def validate_account_currency_schema(conn):
+    """Require nullable legacy currency and an INR default for new accounts."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT data_type, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'users'
+              AND column_name = 'account_currency'
+            """
+        )
+        currency_column = cur.fetchone()
+        default = (
+            re.sub(r"\s+|::text|[()']", "", str(currency_column[2]).lower())
+            if currency_column and currency_column[2] is not None
+            else ""
+        )
+        if (
+            currency_column is None
+            or currency_column[0] != "text"
+            or currency_column[1] != "YES"
+            or default != "inr"
+        ):
+            raise RuntimeError(
+                "Database schema requires users.account_currency as nullable TEXT "
+                "with an INR default for new accounts. Apply migration 003 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT pg_get_constraintdef(currency_constraint.oid),
+                   currency_constraint.convalidated
+            FROM pg_constraint AS currency_constraint
+            JOIN pg_class AS user_table
+              ON user_table.oid = currency_constraint.conrelid
+            JOIN pg_namespace AS user_schema
+              ON user_schema.oid = user_table.relnamespace
+            WHERE currency_constraint.contype = 'c'
+              AND user_schema.nspname = current_schema()
+              AND user_table.relname = 'users'
+              AND pg_get_constraintdef(currency_constraint.oid) ILIKE %s
+            """,
+            ("%account_currency%",),
+        )
+        currency_constraints = cur.fetchall()
+
+    def equivalent_currency_check(definition):
+        compact = re.sub(r"\s+|::text|[()\"]", "", str(definition).lower())
+        return compact in {
+            "checkaccount_currencyisnulloraccount_currency='inr'",
+            "checkaccount_currency='inr'oraccount_currencyisnull",
+        }
+
+    if any(not equivalent_currency_check(row[0]) for row in currency_constraints):
+        raise RuntimeError("Database schema has a conflicting users.account_currency constraint.")
+    if not currency_constraints or not any(
+        equivalent_currency_check(row[0]) and row[1] for row in currency_constraints
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated nullable-INR users.account_currency "
+            "constraint. Apply migration 003 before startup."
+        )
+
+
+def validate_merchant_rules_schema(conn):
+    """Require migration 004 transaction metadata and user_merchant_rules schema."""
+    supported_categories = {
+        "Income", "Rent", "Food", "Groceries", "Transport", "Fuel",
+        "Utilities", "Healthcare", "Insurance", "Investments", "Subscriptions",
+        "Shopping", "EMI & Loans", "Credit Card Payment", "Cash Withdrawal",
+        "Vehicle", "Transfers", "Bank Charges", "Others",
+    }
+    supported_sources = {"keyword_rule", "merchant_rule", "manual", "fallback"}
+
+    def balanced_parens(text):
+        depth = 0
+        for ch in text:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+        return depth == 0
+
+    def compact_outside_quotes(text, column_name):
+        parts = re.split(r"('[^']*')", text)
+        compacted = []
+        for index, part in enumerate(parts):
+            if index % 2 == 1:
+                compacted.append(part)
+            else:
+                cleaned = re.sub(r"::text\b", "", part, flags=re.IGNORECASE)
+                cleaned = re.sub(r"[\s()]", "", cleaned)
+                cleaned = cleaned.replace(f'"{column_name}"', column_name)
+                compacted.append(cleaned.lower())
+        return "".join(compacted)
+
+    def equivalent_check(definition, column_name, allowed_values=None, nullable=False, nonempty=False):
+        text = str(definition or "").strip()
+        if re.search(r"\s+NOT\s+VALID$", text, flags=re.IGNORECASE):
+            return False
+        if not balanced_parens(text):
+            return False
+        if nonempty:
+            if re.findall(r"'[^']*'", text) != ["''"]:
+                return False
+            compact = compact_outside_quotes(text, column_name).replace("!=", "<>")
+            return compact in {
+                f"checkbtrim{column_name}<>''",
+                f"check''<>btrim{column_name}",
+            }
+        expected_literals = {f"'{value}'" for value in allowed_values}
+        literals = re.findall(r"'[^']*'", text)
+        if len(literals) != len(expected_literals) or set(literals) != expected_literals:
+            return False
+        skeleton = re.sub(r"'[^']*'", "'__L__'", compact_outside_quotes(text, column_name))
+        joined = ",".join(["'__L__'"] * len(expected_literals))
+        or_terms = "or".join([f"{column_name}='__L__'"] * len(expected_literals))
+        if nullable:
+            return skeleton in {
+                f"check{column_name}isnullor{column_name}=anyarray[{joined}]",
+                f"check{column_name}=anyarray[{joined}]or{column_name}isnull",
+                f"check{column_name}isnullor{column_name}in{joined}",
+                f"check{column_name}in{joined}or{column_name}isnull",
+                f"check{column_name}isnullor{or_terms}",
+            }
+        return skeleton in {
+            f"check{column_name}=anyarray[{joined}]",
+            f"check{column_name}in{joined}",
+            f"check{or_terms}",
+        }
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT column_name, data_type, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'transactions'
+              AND column_name IN (
+                  'source_transaction_id',
+                  'normalized_merchant',
+                  'needs_categorization',
+                  'categorization_source'
+              )
+            """
+        )
+        tx_columns = {row[0]: (row[1], row[2], row[3]) for row in cur.fetchall()}
+        expected_tx = {
+            "source_transaction_id": ("text", "YES"),
+            "normalized_merchant": ("text", "YES"),
+            "needs_categorization": ("boolean", "NO"),
+            "categorization_source": ("text", "YES"),
+        }
+        if any(
+            name not in tx_columns or tx_columns[name][:2] != spec
+            for name, spec in expected_tx.items()
+        ):
+            raise RuntimeError(
+                "Database schema is missing compatible transactions categorization metadata "
+                "columns. Apply migration 004 before startup."
+            )
+        needs_default = str(tx_columns["needs_categorization"][2] or "").strip().lower()
+        if needs_default not in {"false", "false::boolean"}:
+            raise RuntimeError(
+                "Database schema requires transactions.needs_categorization to default to FALSE. "
+                "Apply migration 004 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = current_schema()
+              AND table_name = 'user_merchant_rules'
+              AND table_type = 'BASE TABLE'
+            """
+        )
+        if not cur.fetchone():
+            raise RuntimeError(
+                "Database schema is missing user_merchant_rules table. "
+                "Apply migration 004 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT column_name, data_type, is_nullable
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'user_merchant_rules'
+            """
+        )
+        rule_columns = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+        expected_rule_columns = {
+            "id": ("bigint", "NO"),
+            "user_id": ("integer", "NO"),
+            "normalized_merchant": ("text", "NO"),
+            "display_merchant": ("text", "NO"),
+            "category": ("text", "NO"),
+            "created_at": ("timestamp with time zone", "NO"),
+        }
+        if any(
+            rule_columns.get(name) != spec
+            for name, spec in expected_rule_columns.items()
+        ):
+            raise RuntimeError(
+                "Database schema has an incompatible user_merchant_rules table definition. "
+                "Apply migration 004 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT relation.relname, c.contype, c.confdeltype, c.convalidated,
+                   pg_get_constraintdef(c.oid),
+                   ARRAY(SELECT attribute.attname
+                         FROM unnest(c.conkey) AS key(attnum)
+                         JOIN pg_attribute AS attribute
+                           ON attribute.attrelid = c.conrelid
+                          AND attribute.attnum = key.attnum
+                         ORDER BY attribute.attname),
+                   ARRAY(SELECT attribute.attname
+                         FROM unnest(c.confkey) AS key(attnum)
+                         JOIN pg_attribute AS attribute
+                           ON attribute.attrelid = c.confrelid
+                          AND attribute.attnum = key.attnum
+                         ORDER BY attribute.attname),
+                   referenced.relname,
+                   referenced_namespace.nspname,
+                   namespace.nspname
+            FROM pg_constraint AS c
+            JOIN pg_class AS relation ON relation.oid = c.conrelid
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            LEFT JOIN pg_class AS referenced ON referenced.oid = c.confrelid
+            LEFT JOIN pg_namespace AS referenced_namespace ON referenced_namespace.oid = referenced.relnamespace
+            WHERE namespace.nspname = current_schema()
+              AND relation.relname IN ('transactions', 'user_merchant_rules')
+            """
+        )
+        constraints = cur.fetchall()
+
+    source_checks = [
+        row for row in constraints
+        if row[0] == "transactions" and row[1] == "c" and "categorization_source" in str(row[4]).lower()
+    ]
+    if any(
+        not equivalent_check(row[4], "categorization_source", supported_sources, nullable=True)
+        for row in source_checks
+    ) or not any(
+        equivalent_check(row[4], "categorization_source", supported_sources, nullable=True) and row[3]
+        for row in source_checks
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated transactions.categorization_source "
+            "check constraint. Apply migration 004 before startup."
+        )
+
+    rule_rows = [row for row in constraints if row[0] == "user_merchant_rules"]
+    if not any(
+        row[1] == "u" and row[5] == ["normalized_merchant", "user_id"] and row[3]
+        for row in rule_rows
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated UNIQUE (user_id, normalized_merchant) "
+            "constraint on user_merchant_rules. Apply migration 004 before startup."
+        )
+    if not any(
+        row[1] == "f"
+        and row[5] == ["user_id"]
+        and row[6] == ["id"]
+        and row[7] == "users"
+        and row[8] == row[9]
+        and row[2] == "c"
+        and row[3]
+        for row in rule_rows
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated cascading users.id foreign key "
+            "on user_merchant_rules. Apply migration 004 before startup."
+        )
+
+    for col_name, allowed, is_nonempty, label in (
+        ("category", supported_categories, False, "user_merchant_rules.category"),
+        ("normalized_merchant", None, True, "user_merchant_rules.normalized_merchant"),
+        ("display_merchant", None, True, "user_merchant_rules.display_merchant"),
+    ):
+        col_checks = [
+            row for row in rule_rows
+            if row[1] == "c" and col_name in str(row[4]).lower()
+        ]
+        if any(
+            not equivalent_check(row[4], col_name, allowed, nonempty=is_nonempty)
+            for row in col_checks
+        ) or not any(
+            equivalent_check(row[4], col_name, allowed, nonempty=is_nonempty) and row[3]
+            for row in col_checks
+        ):
+            raise RuntimeError(
+                f"Database schema is missing a validated {label} check constraint. "
+                "Apply migration 004 before startup."
+            )
+
+
+def validate_statement_coverage_schema(conn):
+    """Ensure migration 005 has been applied with validated constraints."""
+    supported_sources = {"extracted_metadata", "user_confirmed"}
+
+    def balanced_parens(text):
+        depth = 0
+        for ch in text:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+        return depth == 0
+
+    def compact_outside_quotes(text, column_names):
+        parts = re.split(r"('[^']*')", text)
+        compacted = []
+        for index, part in enumerate(parts):
+            if index % 2 == 1:
+                compacted.append(part)
+            else:
+                cleaned = re.sub(r"::text\b", "", part, flags=re.IGNORECASE)
+                cleaned = re.sub(r"[\s()]", "", cleaned)
+                for name in column_names:
+                    cleaned = cleaned.replace(f'"{name}"', name)
+                compacted.append(cleaned.lower())
+        return "".join(compacted)
+
+    def equivalent_order_check(definition):
+        text = str(definition or "").strip()
+        if re.search(r"\s+NOT\s+VALID$", text, flags=re.IGNORECASE) or not balanced_parens(text):
+            return False
+        if re.findall(r"'[^']*'", text):
+            return False
+        return compact_outside_quotes(text, ("period_start", "period_end")) in {
+            "checkperiod_end>=period_start",
+            "checkperiod_start<=period_end",
+        }
+
+    def equivalent_source_check(definition):
+        text = str(definition or "").strip()
+        if re.search(r"\s+NOT\s+VALID$", text, flags=re.IGNORECASE) or not balanced_parens(text):
+            return False
+        expected_literals = {f"'{value}'" for value in supported_sources}
+        literals = re.findall(r"'[^']*'", text)
+        if len(literals) != len(expected_literals) or set(literals) != expected_literals:
+            return False
+        skeleton = re.sub(r"'[^']*'", "'__L__'", compact_outside_quotes(text, ("source",)))
+        joined = ",".join(["'__L__'"] * len(expected_literals))
+        or_terms = "or".join(["source='__L__'"] * len(expected_literals))
+        return skeleton in {
+            f"checksource=anyarray[{joined}]",
+            f"checksourcein{joined}",
+            f"check{or_terms}",
+        }
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = current_schema()
+              AND table_name = 'user_statement_coverage'
+              AND table_type = 'BASE TABLE'
+            """
+        )
+        if not cur.fetchone():
+            raise RuntimeError(
+                "Database schema is missing user_statement_coverage table. "
+                "Apply migration 005 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT column_name, data_type, is_nullable
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'user_statement_coverage'
+            """
+        )
+        coverage_columns = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+        expected_columns = {
+            "id": ("bigint", "NO"),
+            "user_id": ("integer", "NO"),
+            "period_start": ("date", "NO"),
+            "period_end": ("date", "NO"),
+            "source": ("text", "NO"),
+            "created_at": ("timestamp with time zone", "NO"),
+        }
+        if any(
+            coverage_columns.get(name) != spec
+            for name, spec in expected_columns.items()
+        ):
+            raise RuntimeError(
+                "Database schema has an incompatible user_statement_coverage table definition. "
+                "Apply migration 005 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT c.contype, c.confdeltype, c.convalidated,
+                   pg_get_constraintdef(c.oid),
+                   ARRAY(SELECT attribute.attname
+                         FROM unnest(c.conkey) AS key(attnum)
+                         JOIN pg_attribute AS attribute
+                           ON attribute.attrelid = c.conrelid
+                          AND attribute.attnum = key.attnum
+                         ORDER BY attribute.attname),
+                   ARRAY(SELECT attribute.attname
+                         FROM unnest(c.confkey) AS key(attnum)
+                         JOIN pg_attribute AS attribute
+                           ON attribute.attrelid = c.confrelid
+                          AND attribute.attnum = key.attnum
+                         ORDER BY attribute.attname),
+                   referenced.relname,
+                   referenced_namespace.nspname,
+                   namespace.nspname
+            FROM pg_constraint AS c
+            JOIN pg_class AS relation ON relation.oid = c.conrelid
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            LEFT JOIN pg_class AS referenced ON referenced.oid = c.confrelid
+            LEFT JOIN pg_namespace AS referenced_namespace ON referenced_namespace.oid = referenced.relnamespace
+            WHERE namespace.nspname = current_schema()
+              AND relation.relname = 'user_statement_coverage'
+            """
+        )
+        constraints = cur.fetchall()
+
+    if not any(
+        row[0] == "f"
+        and row[4] == ["user_id"]
+        and row[5] == ["id"]
+        and row[6] == "users"
+        and row[7] == row[8]
+        and row[1] == "c"
+        and row[2]
+        for row in constraints
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated cascading users.id foreign key "
+            "on user_statement_coverage. Apply migration 005 before startup."
+        )
+
+    order_checks = [
+        row for row in constraints
+        if row[0] == "c" and "period_end" in str(row[3]).lower()
+    ]
+    if any(not equivalent_order_check(row[3]) for row in order_checks) or not any(
+        equivalent_order_check(row[3]) and row[2] for row in order_checks
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated user_statement_coverage period order "
+            "check constraint. Apply migration 005 before startup."
+        )
+
+    source_checks = [
+        row for row in constraints
+        if row[0] == "c" and "source" in str(row[3]).lower()
+    ]
+    if any(not equivalent_source_check(row[3]) for row in source_checks) or not any(
+        equivalent_source_check(row[3]) and row[2] for row in source_checks
+    ):
+        raise RuntimeError(
+            "Database schema is missing a validated user_statement_coverage.source "
+            "check constraint. Apply migration 005 before startup."
+        )
 
 
 # -------------------------------
@@ -454,9 +999,14 @@ def startup_db():
                 """
             )
 
+        # Persist base tables before checking separately managed migrations. A
+        # readiness failure must not roll back the base schema just created.
+        conn.commit()
         validate_transaction_ownership_schema(conn)
         validate_user_role_schema(conn)
-        conn.commit()
+        validate_account_currency_schema(conn)
+        validate_merchant_rules_schema(conn)
+        validate_statement_coverage_schema(conn)
     except Exception:
         conn.rollback()
         raise
@@ -477,12 +1027,148 @@ def bulk_insert_transactions(cur, transactions):
     execute_values(
         cur,
         """
-        INSERT INTO transactions (user_id, date, description, amount, category)
+        INSERT INTO transactions (
+            user_id, date, description, amount, category,
+            source_transaction_id, normalized_merchant,
+            needs_categorization, categorization_source
+        )
         VALUES %s
         """,
         transactions,
         page_size=1000,
     )
+
+
+SUPPORTED_CATEGORIES = (
+    "Income", "Rent", "Food", "Groceries", "Transport", "Fuel",
+    "Utilities", "Healthcare", "Insurance", "Investments", "Subscriptions",
+    "Shopping", "EMI & Loans", "Credit Card Payment", "Cash Withdrawal",
+    "Vehicle", "Transfers", "Bank Charges", "Others",
+)
+
+_PAYMENT_PREFIX_TOKENS = {
+    "upi", "imps", "neft", "rtgs", "pos", "purchase", "payment", "payments",
+    "transfer", "transfers", "bil", "ecs", "ach", "nach", "mmt", "debit",
+    "credit", "dr", "cr", "inr", "to", "from", "at", "by", "via",
+    "for", "the", "of",
+}
+_GENERIC_MERCHANT_TOKENS = _PAYMENT_PREFIX_TOKENS | {
+    "atm", "cash", "withdrawal", "wdl", "deposit", "dep", "pay", "bank",
+    "charge", "charges", "fee", "fees", "penalty", "card", "bill", "billpay",
+    "online", "shopping", "txn", "transaction", "ref", "rrn", "utr", "id",
+    "order", "ord", "inv", "invoice", "trace", "seq", "stan", "txnid",
+    "msg", "no", "store", "shop", "mart", "mall", "retail", "supermarket",
+    "hypermarket", "market", "bazaar", "merchant", "vendor", "service",
+    "services", "india", "pvt", "ltd", "limited", "llp", "inc", "co",
+    "corp", "company", "enterprise", "enterprises", "traders", "branch",
+    "outlet", "center", "centre", "point", "hub", "club", "zone", "global",
+    "general", "local", "misc", "other", "others", "unknown", "account",
+    "wallet", "self", "cashback", "interest", "salary", "rent", "loan",
+    "emi", "insurance", "auto", "intl", "domestic", "refund", "reversal",
+    "rev", "paytm", "phonepe", "gpay", "googlepay", "bhim", "okaxis",
+    "okicici", "okhdfcbank", "oksbi", "ybl", "ibl", "axl", "and", "in", "on",
+    "rs",
+}
+_BUSINESS_ENTITY_SUFFIXES = {
+    "enterprise", "enterprises", "traders", "company", "corp",
+    "agency", "agencies", "associates", "brothers", "bros", "sons",
+    "exports", "imports", "logistics", "builders", "developers",
+    "infotech", "technologies", "solutions", "holdings", "ventures",
+    "industries", "pharmaceuticals", "pharma",
+}
+
+
+def _extract_merchant_tokens(description):
+    """Extract safe merchant tokens after stripping payment rails, VPAs, and references."""
+    raw = str(description or "").strip()
+    if not raw:
+        return []
+    # Drop personal UPI/email handles without consuming slash-separated merchant segments.
+    text = re.sub(r"[^\s/|,:;]+@[^\s/|,:;]+", " ", raw)
+    # Remove RS/Rs. only when clearly used as a currency/payment marker (before a numeric amount or /-).
+    text = re.sub(
+        r"\bRS\.?(?:\s*[-/:])?\s*\d[\d,]*(?:\.\d+)?(?![A-Za-z])",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\bRS\.?\s*/-", " ", text, flags=re.IGNORECASE)
+    # Remove labeled reference/order/invoice identifiers.
+    text = re.sub(
+        r"\b(?:REF|RRN|UTR|TXN|TXNID|TRANSACTION|ID|ORDER|ORD|INV|INVOICE|TRACE|SEQ|STAN|MSG)\s*[:#/\s-]*[A-Z0-9-]*\d[A-Z0-9-]*\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"[-/|_:,;]+", " ", text)
+    # Strip leading payment-rail prefixes without removing meaningful merchant words.
+    words = text.split()
+    tokens = []
+    for word in words:
+        cleaned = word.strip(".'\"()[]{}")
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        # Drop standalone numbers and bank/reference codes with 5+ digits (e.g. IFSC/UTR).
+        if cleaned.isdigit() or sum(ch.isdigit() for ch in cleaned) >= 5:
+            continue
+        # Drop payment-prefix markers and short non-alpha noise.
+        if low in _PAYMENT_PREFIX_TOKENS:
+            continue
+        if len(cleaned) < 2 or not any(ch.isalpha() for ch in cleaned):
+            continue
+        # Strip trailing/leading lone ampersands while keeping tokens like H&M or M&S.
+        cleaned = cleaned.strip("&")
+        if not cleaned:
+            continue
+        tokens.append(cleaned)
+    return tokens
+
+
+def normalize_merchant(description):
+    """Return a conservative per-user merchant key, or None if generic or unreliable."""
+    tokens = _extract_merchant_tokens(description)
+    if not tokens:
+        return None
+    lower_tokens = [token.lower() for token in tokens]
+    # Reject descriptions composed solely of generic/bank/category words (e.g. STORE, SHOP, RS).
+    has_distinctive_token = any(
+        token not in _GENERIC_MERCHANT_TOKENS and sum(ch.isalpha() for ch in token) >= 3
+        for token in lower_tokens
+    )
+    has_rs_business_name = (
+        len(lower_tokens) >= 2
+        and lower_tokens[0] == "rs"
+        and any(token in _BUSINESS_ENTITY_SUFFIXES for token in lower_tokens[1:])
+    )
+    if not has_distinctive_token and not has_rs_business_name:
+        return None
+    merchant = " ".join(lower_tokens).strip()
+    return merchant[:120] if len(merchant) >= 3 else None
+
+
+def safe_display_merchant(description):
+    """Return a concise display label stripped of payment references and VPAs."""
+    if not normalize_merchant(description):
+        return None
+    tokens = _extract_merchant_tokens(description)
+    display = " ".join(
+        token.upper() if len(token) == 2 and token.isupper()
+        else (token.title() if token.isupper() or token.islower() else token)
+        for token in tokens
+    )
+    return display[:80] if display else None
+
+
+def categorize_for_user(description, merchant_rules=None):
+    """Apply user merchant rules before unchanged keyword rules and Others fallback."""
+    normalized = normalize_merchant(description)
+    if normalized and merchant_rules and normalized in merchant_rules:
+        return merchant_rules[normalized], False, normalized, "merchant_rule"
+    category = categorize(description)
+    if category == "Others":
+        return "Others", True, normalized, "fallback"
+    return category, False, normalized, "keyword_rule"
 
 
 def validate_required_text(value: str, field_name: str, min_length: int = 1):
@@ -627,38 +1313,171 @@ def parse_pdf_table_transactions(table):
     return transactions
 
 
-def extract_pdf_transactions(pdf_bytes):
-    """Extract supported statement rows, converting parser failures to safe client errors."""
-    extracted_text = ""
+def _read_pdf_text_pages(pdf_bytes):
+    """Return secondary selectable text by page, or None when pypdf cannot read it."""
+    try:
+        reader = PdfReader(BytesIO(pdf_bytes), strict=False)
+        if reader.is_encrypted:
+            return None
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"PDF exceeds the {MAX_PDF_PAGES}-page limit.",
+            )
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return pages or None
+    except HTTPException:
+        raise
+    except Exception:
+        return None
+
+
+def _date_led_line_count(text):
+    date_prefix = re.compile(r"^\s*\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b")
+    return sum(bool(date_prefix.match(line)) for line in (text or "").splitlines())
+
+
+def _pdf_row_key(row):
+    return (
+        str(row[0]).strip(),
+        " ".join(str(row[1]).split()).casefold(),
+        round(float(row[2]), 2),
+    )
+
+
+def _normalized_pdf_rows(candidates):
     transactions = []
+    for date_str, description, amount in candidates:
+        add_pdf_transaction(transactions, date_str, description, amount)
+    return [(row["date"], row["description"], row["amount"]) for row in transactions]
+
+
+def _pdf_page_error(page_number, explanation):
+    return HTTPException(
+        status_code=422,
+        detail=(
+            f"PDF page {page_number} {explanation} Existing transactions were not replaced. "
+            "Scanned pages without extractable text are unsupported."
+        ),
+    )
+
+
+def extract_pdf_transactions(pdf_bytes):
+    """Extract only when every page can be validated as supported text transactions."""
+    fallback_pages = _read_pdf_text_pages(pdf_bytes)
     try:
         with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
-            for page in pdf.pages:
-                text = page.extract_text()
-                if text:
-                    extracted_text += text + "\n"
-                    for date_str, description, amount in parse_pdf_text_transactions(text):
-                        add_pdf_transaction(transactions, date_str, description, amount)
-                tables = page.extract_tables()
-                for table in tables:
-                    if not table:
-                        continue
-                    for date_str, description, amount in parse_pdf_table_transactions(table):
-                        add_pdf_transaction(transactions, date_str, description, amount)
+            if len(pdf.pages) > MAX_PDF_PAGES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"PDF exceeds the {MAX_PDF_PAGES}-page limit.",
+                )
+            if not pdf.pages:
+                raise HTTPException(status_code=422, detail="PDF is empty or has no readable pages.")
+
+            if fallback_pages is not None and len(fallback_pages) != len(pdf.pages):
+                raise HTTPException(
+                    status_code=422,
+                    detail="PDF extractors report different page counts. Existing transactions were not replaced.",
+                )
+
+            extracted_text = []
+            transactions = []
+            for page_number, page in enumerate(pdf.pages, start=1):
+                try:
+                    text = page.extract_text() or ""
+                    tables = page.extract_tables() or []
+                except Exception:
+                    raise _pdf_page_error(page_number, "could not be read completely.") from None
+
+                text_rows = _normalized_pdf_rows(parse_pdf_text_transactions(text))
+                table_rows = _normalized_pdf_rows(
+                    [row for table in tables if table for row in parse_pdf_table_transactions(table)]
+                )
+                primary_rows = text_rows + table_rows
+                if _date_led_line_count(text) > len(primary_rows):
+                    raise _pdf_page_error(
+                        page_number,
+                        "contains date-led selectable content outside the supported transaction format.",
+                    )
+                if not primary_rows:
+                    raise _pdf_page_error(
+                        page_number,
+                        "contains no supported transaction rows or has unsupported selectable content.",
+                    )
+
+                if fallback_pages is not None:
+                    fallback_text = fallback_pages[page_number - 1] or ""
+                    fallback_rows = _normalized_pdf_rows(parse_pdf_text_transactions(fallback_text))
+                    if text_rows and Counter(map(_pdf_row_key, text_rows)) != Counter(map(_pdf_row_key, fallback_rows)):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                f"PDF extractors disagree on transaction rows on page {page_number}. "
+                                "Existing transactions were not replaced."
+                            ),
+                        )
+                    if not text_rows and table_rows and fallback_rows:
+                        table_counts = Counter(map(_pdf_row_key, table_rows))
+                        fallback_counts = Counter(map(_pdf_row_key, fallback_rows))
+                        if fallback_counts != table_counts:
+                            raise HTTPException(
+                                status_code=422,
+                                detail=(
+                                    f"PDF extractors disagree on transaction rows on page {page_number}. "
+                                    "Existing transactions were not replaced."
+                                ),
+                            )
+
+                extracted_text.append(text)
+                transactions.extend(
+                    {"date": row[0], "description": row[1], "amount": row[2]}
+                    for row in primary_rows
+                )
+
+            return "\n".join(text for text in extracted_text if text), transactions
+    except HTTPException:
+        raise
     except Exception:
-        logger.info("Uploaded PDF could not be parsed")
-        raise HTTPException(
-            status_code=422,
-            detail="PDF could not be read. Upload a valid text-based statement or CSV file.",
-        ) from None
-    return extracted_text, transactions
+        if fallback_pages is None:
+            logger.info("Uploaded PDF could not be parsed")
+            raise HTTPException(
+                status_code=422,
+                detail="PDF could not be read. Upload a valid text-based statement or CSV file.",
+            ) from None
+        if len(fallback_pages) > MAX_PDF_PAGES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"PDF exceeds the {MAX_PDF_PAGES}-page limit.",
+            ) from None
+        if not fallback_pages:
+            raise HTTPException(status_code=422, detail="PDF is empty or has no readable pages.") from None
+
+        transactions = []
+        for page_number, text in enumerate(fallback_pages, start=1):
+            rows = _normalized_pdf_rows(parse_pdf_text_transactions(text))
+            if _date_led_line_count(text) > len(rows):
+                raise _pdf_page_error(
+                    page_number,
+                    "contains date-led selectable content outside the supported transaction format.",
+                ) from None
+            if not rows:
+                raise _pdf_page_error(
+                    page_number,
+                    "could not be validated by the primary extractor or parsed by the text fallback.",
+                ) from None
+            transactions.extend(
+                {"date": row[0], "description": row[1], "amount": row[2]}
+                for row in rows
+            )
+        return "\n".join(text for text in fallback_pages if text), transactions
 
 
 def has_keyword(desc: str, keywords: tuple[str, ...]) -> bool:
     return any(keyword in desc for keyword in keywords)
 
 
-def categorize(description: str) -> str:
+def categorize(description: str, *, explain: bool = False):
     desc = " ".join(str(description or "").upper().split())
 
     category_rules = [
@@ -904,8 +1723,13 @@ def categorize(description: str) -> str:
 
     for category, keywords in category_rules:
         if has_keyword(desc, keywords):
-            return category
+            if not explain:
+                return category
+            matched_keyword = next(keyword for keyword in keywords if keyword in desc)
+            return {"category": category, "matched_keyword": matched_keyword}
 
+    if explain:
+        return {"category": "Others", "matched_keyword": None}
     return "Others"
 
 
@@ -1243,8 +2067,8 @@ def signup(user: SignupRequest, db=Depends(get_db)):
         hashed_pw = hash_password(user.password)
         cur.execute(
             """
-            INSERT INTO users (name, email, password_hash)
-            VALUES (%s, %s, %s) RETURNING id
+            INSERT INTO users (name, email, password_hash, account_currency)
+            VALUES (%s, %s, %s, 'INR') RETURNING id
             """,
             (name, email, hashed_pw),
         )
@@ -1587,162 +2411,595 @@ def reset_password(
 # -------------------------------
 # File Upload
 # -------------------------------
+def _parse_uploaded_statement(filename, content):
+    extension = os.path.splitext(filename.lower())[1]
+    if extension != ".pdf":
+        try:
+            return parse_statement_file(
+                filename,
+                content,
+                maximum_rows=MAX_UPLOAD_ROWS,
+                allow_invalid_rows=True,
+            )
+        except StatementParseError as exc:
+            raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
+
+    extracted_text, extracted_rows = extract_pdf_transactions(content)
+    if not extracted_rows:
+        raise HTTPException(
+            status_code=422,
+            detail="No supported transactions were found in this PDF. Scanned PDFs are not supported.",
+        )
+    transactions = []
+    invalid_rows = []
+    for row_number, row in enumerate(extracted_rows, start=1):
+        txn_date = parse_indian_date(row.get("date"))
+        description = str(row.get("description") or "").strip()
+        amount = parse_indian_amount(row.get("amount"))
+        reasons = []
+        if txn_date is None:
+            reasons.append("Date is missing or not recognized.")
+        if not description:
+            reasons.append("Description is missing.")
+        if amount is None:
+            reasons.append("Amount is missing, invalid, or has an ambiguous sign.")
+        if reasons:
+            original_row = {
+                "date": str(row.get("date") or ""),
+                "description": description,
+                "amount": str(row.get("amount") or ""),
+            }
+            invalid_rows.append({
+                "row_number": row_number,
+                **original_row,
+                "original": original_row,
+                "reasons": reasons,
+                "reason": " ".join(reasons),
+            })
+            continue
+        transactions.append({
+            "row_number": row_number,
+            "date": txn_date,
+            "description": description,
+            "amount": round(float(amount), 2),
+            "source_transaction_id": None,
+        })
+    if not transactions and not invalid_rows:
+        raise HTTPException(status_code=422, detail="No supported transactions were found in this PDF.")
+    if len(extracted_rows) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=413, detail=f"PDF exceeds the {MAX_UPLOAD_ROWS}-transaction limit")
+    period_start, period_end = extract_statement_period(extracted_text)
+    return StatementParseResult(
+        transactions,
+        currency_hint(extracted_text),
+        len(extracted_rows),
+        len(invalid_rows),
+        invalid_rows,
+        statement_period_start=period_start,
+        statement_period_end=period_end,
+        statement_period_source="extracted_metadata" if period_start and period_end else None,
+    )
+
+
+def _decode_row_numbers(value, field_name):
+    try:
+        values = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a JSON list of row numbers") from None
+    if not isinstance(values, list) or any(isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in values):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a JSON list of positive row numbers")
+    if len(values) != len(set(values)):
+        raise HTTPException(status_code=400, detail=f"{field_name} contains duplicate row numbers")
+    return set(values)
+
+
+def _decode_corrections(value):
+    try:
+        raw_corrections = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Corrections must be a JSON object keyed by row number") from None
+    if not isinstance(raw_corrections, dict):
+        raise HTTPException(status_code=400, detail="Corrections must be a JSON object keyed by row number")
+    corrections = {}
+    for raw_row_number, values in raw_corrections.items():
+        if not isinstance(raw_row_number, str) or not re.fullmatch(r"[1-9]\d*", raw_row_number):
+            raise HTTPException(status_code=400, detail="Correction row numbers must be positive integers")
+        row_number = int(raw_row_number)
+        if row_number < 1 or row_number in corrections or not isinstance(values, dict):
+            raise HTTPException(status_code=400, detail="Correction rows or values are invalid")
+        if set(values) - {"date", "description", "amount"}:
+            raise HTTPException(status_code=400, detail="Only date, description, and amount can be corrected")
+        validated_values = {}
+        for field_name, field_value in values.items():
+            if field_name in {"date", "description"}:
+                if not isinstance(field_value, str):
+                    raise HTTPException(status_code=400, detail=f"Correction value for {field_name} must be a string")
+                validated_values[field_name] = field_value
+            elif isinstance(field_value, str):
+                validated_values[field_name] = field_value
+            elif (
+                isinstance(field_value, (int, float))
+                and not isinstance(field_value, bool)
+                and isfinite(float(field_value))
+            ):
+                validated_values[field_name] = str(field_value)
+            else:
+                raise HTTPException(status_code=400, detail="Correction value for amount must be a string or finite number")
+        corrections[row_number] = validated_values
+    return corrections
+
+
+def _resolve_statement_review(parsed, corrections, excluded_invalid_rows):
+    invalid_by_row = {row["row_number"]: row for row in parsed.invalid_rows}
+    if not set(corrections) <= set(invalid_by_row):
+        raise HTTPException(status_code=400, detail="A correction refers to a row that is not invalid in this upload")
+    if not excluded_invalid_rows <= set(invalid_by_row):
+        raise HTTPException(status_code=400, detail="An excluded row is not invalid in this upload")
+    if set(corrections) & excluded_invalid_rows:
+        raise HTTPException(status_code=400, detail="A row cannot be corrected and excluded at the same time")
+
+    transactions = list(parsed.transactions)
+    unresolved = []
+    corrected_count = 0
+    for row_number, row in invalid_by_row.items():
+        if row_number in excluded_invalid_rows:
+            continue
+        changes = corrections.get(row_number)
+        original_values = row.get("original") or {
+            "date": row.get("date", ""),
+            "description": row.get("description", ""),
+            "amount": row.get("amount", ""),
+        }
+        if changes is None:
+            unresolved.append({**row, "original": original_values})
+            continue
+        txn_date = parse_indian_date(changes.get("date", row.get("date")))
+        description = str(changes.get("description", row.get("description", ""))).strip()
+        amount = parse_indian_amount(changes.get("amount", row.get("amount")))
+        reasons = []
+        if txn_date is None:
+            reasons.append("Date is missing or not recognized.")
+        if not description:
+            reasons.append("Description is missing.")
+        if amount is None:
+            reasons.append("Amount is missing, invalid, or has an ambiguous sign.")
+        if reasons:
+            unresolved.append({
+                "row_number": row_number,
+                "date": changes.get("date", row.get("date", "")),
+                "description": description,
+                "amount": changes.get("amount", row.get("amount", "")),
+                "original": original_values,
+                "reasons": reasons,
+                "reason": " ".join(reasons),
+            })
+            continue
+        transactions.append({
+            "row_number": row_number,
+            "date": txn_date,
+            "description": description,
+            "amount": round(float(amount), 2),
+            "source_transaction_id": None,
+        })
+        corrected_count += 1
+    transactions.sort(key=lambda transaction: transaction["row_number"])
+    return transactions, unresolved, corrected_count
+
+
+def _transaction_fingerprint(transaction):
+    description = unicodedata.normalize("NFKD", str(transaction.get("description") or ""))
+    description = "".join(character for character in description if not unicodedata.combining(character)).casefold()
+    description = re.sub(r"[^\w]+", " ", description, flags=re.UNICODE).strip()
+    return (
+        parse_indian_date(transaction.get("date")),
+        description,
+        round(float(transaction.get("amount") or 0), 2),
+    )
+
+
+def _duplicate_candidates(cur, user_id, transactions, *, compare_existing):
+    existing_fingerprints = set()
+    if compare_existing and transactions:
+        dates = [transaction["date"] for transaction in transactions]
+        cur.execute(
+            """
+            SELECT date, description, amount
+            FROM transactions
+            WHERE user_id = %s AND date BETWEEN %s AND %s
+            """,
+            (user_id, min(dates), max(dates)),
+        )
+        existing_fingerprints = {
+            _transaction_fingerprint({"date": row[0], "description": row[1], "amount": row[2]})
+            for row in cur.fetchall()
+        }
+
+    candidates = []
+    first_incoming_row = {}
+    for transaction in transactions:
+        fingerprint = _transaction_fingerprint(transaction)
+        prior_row = first_incoming_row.get(fingerprint)
+        if fingerprint in existing_fingerprints:
+            reason = "Date, normalized description, and amount match an existing transaction. This may still be a legitimate repeat."
+        elif prior_row is not None:
+            reason = f"Date, normalized description, and amount match another uploaded row (row {prior_row}). This may still be a legitimate repeat."
+        else:
+            first_incoming_row[fingerprint] = transaction["row_number"]
+            continue
+        candidates.append({
+            "row_number": transaction["row_number"],
+            "date": transaction["date"].isoformat(),
+            "description": transaction["description"],
+            "amount": transaction["amount"],
+            "reason": reason,
+        })
+    return candidates
+
+
+def _serialize_transactions(transactions):
+    return [
+        {**transaction, "date": transaction["date"].isoformat()}
+        for transaction in transactions
+    ]
+
+
+def _resolve_upload_coverage(parsed, coverage_start_raw, coverage_end_raw):
+    start_text = coverage_start_raw.strip() if isinstance(coverage_start_raw, str) else ""
+    end_text = coverage_end_raw.strip() if isinstance(coverage_end_raw, str) else ""
+    if bool(start_text) != bool(end_text):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide both statement coverage start and end dates.",
+        )
+    if start_text and end_text:
+        try:
+            period_start = date.fromisoformat(start_text)
+            period_end = date.fromisoformat(end_text)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="Statement coverage dates must use YYYY-MM-DD format.",
+            ) from None
+        if period_end < period_start:
+            raise HTTPException(
+                status_code=422,
+                detail="Statement coverage end date must be on or after the start date.",
+            )
+        if (
+            parsed.statement_period_source == "extracted_metadata"
+            and parsed.statement_period_start == period_start
+            and parsed.statement_period_end == period_end
+        ):
+            return period_start, period_end, "extracted_metadata"
+        return period_start, period_end, "user_confirmed"
+    if (
+        parsed.statement_period_source == "extracted_metadata"
+        and parsed.statement_period_start is not None
+        and parsed.statement_period_end is not None
+    ):
+        return (
+            parsed.statement_period_start,
+            parsed.statement_period_end,
+            "extracted_metadata",
+        )
+    return None, None, None
+
+
 @app.post("/upload", response_model=UploadResponse)
 async def upload_file(
     user_id: int = Depends(get_current_user_id),
     file: UploadFile = File(...),
     db=Depends(get_db),
+    mode: str = Form("append"),
+    confirm_replace: bool = Form(False),
+    confirm_inr: bool = Form(False),
+    preview_only: bool = Form(False),
+    confirm_exclusions: bool = Form(False),
+    corrections_json: str = Form("{}"),
+    exclude_invalid_rows_json: str = Form("[]"),
+    exclude_duplicate_rows_json: str = Form("[]"),
+    coverage_start: Optional[str] = Form(None),
+    coverage_end: Optional[str] = Form(None),
 ):
     conn, cur = db
-    logger.info("Upload request for authenticated user %s", user_id)
-
+    writes_started = False
+    lock_acquired = False
+    # FastAPI supplies these Form defaults for HTTP requests; normalize them for
+    # direct endpoint calls used by focused unit tests.
+    if not isinstance(mode, str):
+        mode = "append"
+    if not isinstance(confirm_replace, bool):
+        confirm_replace = False
+    if not isinstance(confirm_inr, bool):
+        confirm_inr = False
+    if not isinstance(preview_only, bool):
+        preview_only = False
+    if not isinstance(confirm_exclusions, bool):
+        confirm_exclusions = False
+    if not isinstance(corrections_json, str):
+        corrections_json = "{}"
+    if not isinstance(exclude_invalid_rows_json, str):
+        exclude_invalid_rows_json = "[]"
+    if not isinstance(exclude_duplicate_rows_json, str):
+        exclude_duplicate_rows_json = "[]"
+    if not isinstance(coverage_start, str):
+        coverage_start = None
+    if not isinstance(coverage_end, str):
+        coverage_end = None
+    logger.info("Statement upload request for authenticated user %s", user_id)
     try:
         if not file.filename:
             raise HTTPException(status_code=400, detail="Uploaded file must have a name")
-
-        filename = file.filename.lower()
-
+        filename = file.filename.strip()
+        extension = os.path.splitext(filename.lower())[1]
+        if extension not in {".csv", ".xls", ".xlsx", ".tsv", ".html", ".htm", ".pdf"}:
+            raise HTTPException(status_code=400, detail="Unsupported file type. Use CSV, XLS, XLSX, TSV, HTML, HTM, or text-based PDF.")
+        if mode not in {"append", "replace"}:
+            raise HTTPException(status_code=400, detail="Import mode must be append or replace")
         upload_bytes = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
         if len(upload_bytes) > MAX_UPLOAD_SIZE_BYTES:
             raise HTTPException(status_code=413, detail="File exceeds the configured upload size limit")
 
-        if filename.endswith(".csv"):
-            try:
-                df = pd.read_csv(BytesIO(upload_bytes))
-            except Exception:
-                raise HTTPException(status_code=400, detail="CSV could not be read; check its format and encoding")
-            df.columns = df.columns.str.strip().str.lower()
-            if df.columns.duplicated().any():
-                raise HTTPException(
-                    status_code=400,
-                    detail="CSV contains duplicate column names after trimming spaces and ignoring case.",
-                )
+        parsed = _parse_uploaded_statement(filename, upload_bytes)
+        if parsed.rows_seen > MAX_UPLOAD_ROWS or len(parsed.transactions) > MAX_UPLOAD_ROWS:
+            raise HTTPException(status_code=413, detail=f"Statement exceeds the {MAX_UPLOAD_ROWS:,}-row limit")
+        corrections = _decode_corrections(corrections_json)
+        excluded_invalid = _decode_row_numbers(exclude_invalid_rows_json, "Excluded invalid rows")
+        excluded_duplicates = _decode_row_numbers(exclude_duplicate_rows_json, "Excluded duplicate rows")
+        transactions, invalid_rows, corrected_count = _resolve_statement_review(
+            parsed,
+            corrections,
+            excluded_invalid,
+        )
+        if parsed.source_currency_hint == "foreign":
+            raise HTTPException(
+                status_code=422,
+                detail="This statement appears to use a non-INR currency. Foreign-currency conversion is not supported.",
+            )
+        cur.execute("SELECT account_currency FROM users WHERE id = %s FOR UPDATE", (user_id,))
+        lock_acquired = True
+        user_row = cur.fetchone()
+        if not user_row:
+            raise HTTPException(status_code=401, detail="Authenticated account no longer exists")
+        stored_account_currency = user_row[0]
+        if stored_account_currency not in (None, "INR"):
+            raise HTTPException(
+                status_code=409,
+                detail="The account currency is incompatible with this INR-only importer.",
+            )
+        cur.execute("SELECT count(*) FROM transactions WHERE user_id = %s", (user_id,))
+        count_row = cur.fetchone()
+        try:
+            existing_count = int(count_row[0]) if count_row else 0
+        except (TypeError, ValueError, IndexError):
+            existing_count = 0
+        # Require explicit confirmation whenever the persisted account currency
+        # is still NULL. Once INR is confirmed and persisted, subsequent imports
+        # use that saved value (foreign-currency statements remain rejected).
+        currency_confirmation_required = stored_account_currency is None
+        candidates = _duplicate_candidates(
+            cur,
+            user_id,
+            transactions,
+            compare_existing=mode == "append",
+        )
+        candidate_rows = {candidate["row_number"] for candidate in candidates}
+        if not excluded_duplicates <= candidate_rows:
+            raise HTTPException(status_code=400, detail="A selected duplicate row is not a candidate in this upload")
+        rows_to_insert = [
+            transaction for transaction in transactions
+            if transaction["row_number"] not in excluded_duplicates
+        ]
+        rows_excluded = len(excluded_invalid) + len(excluded_duplicates)
+        rows_accepted = len(rows_to_insert)
+        rows_valid = len(transactions)
+        base_skipped = max(0, parsed.rows_skipped - len(parsed.invalid_rows))
+        rows_skipped = base_skipped + rows_excluded + len(invalid_rows)
+        total_income = sum(transaction["amount"] for transaction in rows_to_insert if transaction["amount"] > 0)
+        total_expenses = sum(abs(transaction["amount"]) for transaction in rows_to_insert if transaction["amount"] < 0)
+        period_start, period_end, period_source = _resolve_upload_coverage(
+            parsed, coverage_start, coverage_end
+        )
+        result_payload = {
+            "rows_detected": parsed.rows_seen,
+            "rows_valid": rows_valid,
+            "rows_invalid": len(invalid_rows),
+            "rows_corrected": corrected_count,
+            "rows_excluded": rows_excluded,
+            "rows_accepted": rows_accepted,
+            "rows_skipped": rows_skipped,
+            "total_income": round(total_income, 2),
+            "total_expenses": round(total_expenses, 2),
+            "existing_transactions": existing_count,
+            "account_currency": stored_account_currency,
+            "currency_persisted": False,
+            "source_currency_hint": parsed.source_currency_hint,
+            "currency_confirmation_required": currency_confirmation_required,
+            "invalid_rows": invalid_rows,
+            "duplicate_candidates": candidates,
+            "excluded_row_numbers": sorted(excluded_invalid | excluded_duplicates),
+            "statement_period_start": period_start.isoformat() if period_start else None,
+            "statement_period_end": period_end.isoformat() if period_end else None,
+            "statement_period_source": period_source,
+            "coverage_recorded": False,
+            "preview": "text extracted" if extension == ".pdf" else "table parsed",
+            "transactions": _serialize_transactions(rows_to_insert),
+        }
+        if preview_only:
+            conn.rollback()
+            return {"status": "preview", "rows_loaded": 0, **result_payload}
+        if invalid_rows:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{len(invalid_rows)} transaction row(s) remain invalid. Correct or explicitly exclude each row before importing.",
+            )
+        if currency_confirmation_required and not confirm_inr:
+            raise HTTPException(
+                status_code=422,
+                detail="Confirm the statement and, for Append, existing account history are INR. No currency conversion is performed.",
+            )
+        if mode == "replace" and not confirm_replace:
+            raise HTTPException(status_code=400, detail="Confirm Replace all history before importing")
+        if rows_excluded and not confirm_exclusions:
+            raise HTTPException(status_code=400, detail="Confirm the rows you chose to exclude before importing")
+        if not rows_to_insert:
+            raise HTTPException(status_code=422, detail="No accepted transactions remain to import; existing history was preserved.")
+        if period_start is None or period_end is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Confirm the statement coverage start and end dates before importing.",
+            )
+        if any(
+            transaction["date"] < period_start or transaction["date"] > period_end
+            for transaction in rows_to_insert
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="One or more accepted transactions fall outside the confirmed statement coverage period.",
+            )
 
-            required_cols = ["date", "description", "amount"]
-            for col in required_cols:
-                if col not in df.columns:
-                    raise HTTPException(status_code=400, detail=f"Missing column: {col}")
-
-            if len(df) > MAX_UPLOAD_ROWS:
-                raise HTTPException(status_code=413, detail=f"CSV exceeds the {MAX_UPLOAD_ROWS}-row limit")
-            source_rows = len(df)
-            df["description"] = df["description"].fillna("").astype(str).str.strip()
-            df["date"] = pd.to_datetime(df["date"], errors="coerce", format="%Y-%m-%d")
-            df["amount"] = pd.to_numeric(df["amount"], errors="coerce")
-            df = df[df["amount"].map(lambda amount: pd.notna(amount) and isfinite(float(amount)))]
-            df = df.dropna(subset=["date", "amount"])
-            df = df[df["description"].str.len() > 0]
-            rows_skipped = source_rows - len(df)
-            if rows_skipped:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{rows_skipped} CSV row(s) failed validation. No transactions were imported; "
-                        "existing transaction history was preserved. Correct the file and upload it again."
-                    ),
-                )
-            if df.empty:
-                raise HTTPException(status_code=422, detail="No valid transactions were found in this CSV")
-
-            records = []
-            date_index = df.columns.get_loc("date")
-            description_index = df.columns.get_loc("description")
-            amount_index = df.columns.get_loc("amount")
-            for row in df.itertuples(index=False, name=None):
-                txn_date = row[date_index]
-                if isinstance(txn_date, pd.Timestamp):
-                    txn_date = txn_date.date()
-                description = str(row[description_index])
-                records.append(
-                    (
-                        user_id,
-                        txn_date,
-                        description,
-                        float(row[amount_index]),
-                        categorize(description),
-                    )
-                )
-
-            cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
-            bulk_insert_transactions(cur, records)
-
-            conn.commit()
-            logger.info("CSV uploaded for user %s: %s rows", user_id, len(df))
-            return {"status": "success", "rows_loaded": len(df), "rows_skipped": rows_skipped}
-
-        if filename.endswith(".pdf"):
-            extracted_text, transactions = extract_pdf_transactions(upload_bytes)
-
-            if not transactions:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "No transactions were found in this PDF. "
-                        "Please upload a text-based statement or CSV file."
-                    ),
-                )
-            parsed_count = len(transactions)
-            normalized_transactions = []
-            for txn in transactions:
-                parsed_date = pd.to_datetime(txn["date"], dayfirst=True, errors="coerce")
-                description = str(txn["description"] or "").strip()
-                if pd.isna(parsed_date) or not description:
-                    continue
-                txn["date"] = parsed_date.date()
-                txn["description"] = description
-                normalized_transactions.append(txn)
-            transactions = normalized_transactions
-            rows_skipped = parsed_count - len(transactions)
-            if rows_skipped:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "The PDF contains transaction rows with invalid dates or descriptions. "
-                        "Full replacement was canceled; existing transactions were not replaced."
-                    ),
-                )
-            if not transactions:
-                raise HTTPException(status_code=422, detail="No transactions with valid dates and descriptions were found in this PDF")
-            if len(transactions) > MAX_UPLOAD_ROWS:
-                raise HTTPException(status_code=413, detail=f"PDF exceeds the {MAX_UPLOAD_ROWS}-transaction limit")
-
-            records = [
+        cur.execute(
+            "SELECT normalized_merchant, category FROM user_merchant_rules WHERE user_id = %s",
+            (user_id,),
+        )
+        merchant_rules = {row[0]: row[1] for row in cur.fetchall()}
+        records = []
+        for transaction in rows_to_insert:
+            category, needs_cat, normalized, source = categorize_for_user(
+                transaction["description"], merchant_rules
+            )
+            records.append(
                 (
                     user_id,
-                    txn["date"],
-                    txn["description"],
-                    float(txn["amount"]),
-                    categorize(txn["description"]),
+                    transaction["date"],
+                    transaction["description"],
+                    float(transaction["amount"]),
+                    category,
+                    transaction.get("source_transaction_id"),
+                    normalized,
+                    needs_cat,
+                    source,
                 )
-                for txn in transactions
-            ]
-
-            cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
-            bulk_insert_transactions(cur, records)
-
-            conn.commit()
-            logger.info(
-                "PDF uploaded for user %s: %s transactions",
-                user_id,
-                len(transactions),
             )
-            return {
-                "status": "success",
-                "rows_loaded": len(transactions),
-                "rows_skipped": rows_skipped,
-                "preview": "text extracted" if extracted_text.strip() else "",
-                "transactions": transactions[:20],
-            }
-
-        raise HTTPException(status_code=400, detail="Unsupported file type. Use CSV or PDF.")
-
+        writes_started = True
+        currency_persisted = False
+        if mode == "replace":
+            cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
+            cur.execute("DELETE FROM user_statement_coverage WHERE user_id = %s", (user_id,))
+        if stored_account_currency is None:
+            cur.execute(
+                "UPDATE users SET account_currency = 'INR' WHERE id = %s AND account_currency IS NULL",
+                (user_id,),
+            )
+            currency_persisted = True
+        bulk_insert_transactions(cur, records)
+        cur.execute(
+            """
+            INSERT INTO user_statement_coverage (user_id, period_start, period_end, source)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (user_id, period_start, period_end, period_source),
+        )
+        conn.commit()
+        effective_currency = stored_account_currency or "INR"
+        logger.info("Statement import for user %s: %s rows added in %s mode", user_id, len(records), mode)
+        return {
+            "status": "success",
+            "rows_loaded": len(records),
+            **{
+                **result_payload,
+                "account_currency": effective_currency,
+                "currency_persisted": currency_persisted,
+                "coverage_recorded": True,
+            },
+        }
     except HTTPException:
+        if writes_started or lock_acquired:
+            conn.rollback()
         raise
-
     except Exception:
         conn.rollback()
-        logger.exception("Upload failed")
-        raise HTTPException(status_code=500, detail="Internal server error")
+        logger.exception("Statement import failed")
+        raise HTTPException(status_code=500, detail="Statement import failed; existing data was preserved.")
+
+
+# -------------------------------
+# Statement Coverage Endpoints
+# -------------------------------
+@app.get("/statement-coverage")
+def get_statement_coverage(
+    user_id: int = Depends(get_current_user_id),
+    db=Depends(get_db),
+):
+    _conn, cur = db
+    try:
+        cur.execute(
+            """
+            SELECT period_start, period_end
+            FROM user_statement_coverage
+            WHERE user_id = %s
+            ORDER BY period_start, period_end
+            """,
+            (user_id,),
+        )
+        coverage_rows = cur.fetchall()
+        cur.execute(
+            "SELECT date FROM transactions WHERE user_id = %s",
+            (user_id,),
+        )
+        tx_dates = [row[0] for row in cur.fetchall()]
+        return summarize_statement_coverage(coverage_rows, tx_dates)
+    except Exception:
+        logger.exception("Statement coverage lookup failed")
+        raise HTTPException(status_code=500, detail="Statement coverage could not be loaded")
+
+
+@app.post("/statement-coverage")
+def record_zero_transaction_coverage(
+    payload: StatementCoverageCreateRequest,
+    user_id: int = Depends(get_current_user_id),
+    db=Depends(get_db),
+):
+    """Record confirmed statement coverage for a zero-transaction period."""
+    conn, cur = db
+    writes_started = False
+    try:
+        if payload.period_end < payload.period_start:
+            raise HTTPException(
+                status_code=422,
+                detail="Statement coverage end date must be on or after the start date.",
+            )
+        if not payload.confirm_zero_transactions:
+            raise HTTPException(
+                status_code=400,
+                detail="Confirm that this statement covers the selected period with zero transactions.",
+            )
+        cur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=401, detail="Authenticated account no longer exists")
+        writes_started = True
+        cur.execute(
+            """
+            INSERT INTO user_statement_coverage (user_id, period_start, period_end, source)
+            VALUES (%s, %s, %s, 'user_confirmed')
+            """,
+            (user_id, payload.period_start, payload.period_end),
+        )
+        conn.commit()
+        return {
+            "status": "recorded",
+            "period_start": payload.period_start.isoformat(),
+            "period_end": payload.period_end.isoformat(),
+            "source": "user_confirmed",
+        }
+    except HTTPException:
+        if writes_started:
+            conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        logger.exception("Recording zero-transaction statement coverage failed")
+        raise HTTPException(status_code=500, detail="Statement coverage could not be recorded")
 
 
 # -------------------------------
@@ -1754,6 +3011,7 @@ def delete_transactions(user_id: int = Depends(get_current_user_id), db=Depends(
 
     try:
         cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
+        cur.execute("DELETE FROM user_statement_coverage WHERE user_id = %s", (user_id,))
         conn.commit()
 
         logger.info("All transactions deleted for user %s", user_id)
@@ -1770,6 +3028,7 @@ def delete_account(user_id: int = Depends(get_current_user_id), db=Depends(get_d
     conn, cur = db
 
     try:
+        cur.execute("DELETE FROM user_statement_coverage WHERE user_id = %s", (user_id,))
         cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
         cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
         conn.commit()
@@ -1860,7 +3119,8 @@ def get_transactions(
             params.append(date_to)
 
         sql = (
-            "SELECT date, description, amount, category FROM transactions WHERE "
+            "SELECT id, date, description, amount, category, needs_categorization, "
+            "categorization_source, normalized_merchant FROM transactions WHERE "
             + " AND ".join(where)
             + " ORDER BY date DESC, id DESC"
         )
@@ -1874,15 +3134,42 @@ def get_transactions(
             rows = rows[:limit]
             response.headers["X-Has-More"] = "true" if has_more else "false"
 
-        return [
-            {
-                "date": str(row[0]),
-                "description": row[1],
-                "amount": row[2],
-                "category": row[3],
-            }
-            for row in rows
-        ]
+        merchant_rule_names = {}
+        if any(len(row) >= 7 and row[6] == "merchant_rule" for row in rows):
+            cur.execute(
+                "SELECT normalized_merchant, display_merchant FROM user_merchant_rules WHERE user_id = %s",
+                (user_id,),
+            )
+            merchant_rule_names = {row[0]: row[1] for row in cur.fetchall()}
+
+        result = []
+        for row in rows:
+            if len(row) >= 8:
+                tx_id, tx_date, desc, amount, cat, needs_cat, source, norm_merchant = row[:8]
+            elif len(row) >= 7:
+                tx_id, tx_date, desc, amount, cat, needs_cat, source = row[:7]
+                norm_merchant = None
+            else:
+                tx_id, needs_cat, source, norm_merchant = None, False, None, None
+                tx_date, desc, amount, cat = row[:4]
+            result.append(
+                {
+                    "id": tx_id,
+                    "date": str(tx_date),
+                    "description": desc,
+                    "amount": amount,
+                    "category": cat,
+                    "needs_categorization": bool(needs_cat),
+                    "categorization_explanation": build_transaction_categorization_explanation(
+                        desc,
+                        cat,
+                        categorize,
+                        categorization_source=source,
+                        merchant_rule_name=merchant_rule_names.get(norm_merchant) if norm_merchant else None,
+                    ),
+                }
+            )
+        return result
 
     except HTTPException:
         raise
@@ -1890,6 +3177,233 @@ def get_transactions(
     except Exception:
         logger.exception("Transactions fetch failed")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+@app.put("/transactions/{transaction_id}/category")
+def update_transaction_category(
+    transaction_id: int,
+    request: CategoryUpdateRequest,
+    user_id: int = Depends(get_current_user_id),
+    db=Depends(get_db),
+):
+    conn, cur = db
+    category = (request.category or "").strip()
+    if category not in SUPPORTED_CATEGORIES:
+        raise HTTPException(status_code=422, detail="Choose a category from the supported list")
+
+    try:
+        cur.execute(
+            "SELECT description, category, needs_categorization "
+            "FROM transactions WHERE id = %s AND user_id = %s FOR UPDATE",
+            (transaction_id, user_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Transaction was not found for this account")
+        description, current_category, current_needs_cat = row[0], row[1], bool(row[2])
+        normalized = normalize_merchant(description)
+        display_name = safe_display_merchant(description)
+
+        if request.remember_merchant and not normalized:
+            raise HTTPException(
+                status_code=422,
+                detail="This description is too generic to remember as a merchant",
+            )
+
+        if request.apply_to_matching:
+            if not normalized:
+                raise HTTPException(
+                    status_code=422,
+                    detail="This description cannot be normalized reliably for matching transactions",
+                )
+            is_target_eligible = (
+                current_needs_cat
+                or current_category is None
+                or not str(current_category).strip()
+                or str(current_category).strip().lower() == "others"
+            )
+            if not is_target_eligible:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This transaction is already categorized and cannot be bulk-reassigned",
+                )
+            cur.execute(
+                """
+                SELECT id, description, normalized_merchant
+                FROM transactions
+                WHERE user_id = %s
+                  AND (
+                      needs_categorization IS TRUE
+                      OR category IS NULL
+                      OR btrim(category) = ''
+                      OR lower(btrim(category)) = 'others'
+                  )
+                ORDER BY id
+                FOR UPDATE
+                """,
+                (user_id,),
+            )
+            matching_ids = [
+                candidate_id
+                for candidate_id, candidate_desc, candidate_norm in cur.fetchall()
+                if (candidate_norm == normalized or normalize_merchant(candidate_desc) == normalized)
+            ]
+            if transaction_id not in matching_ids:
+                matching_ids.append(transaction_id)
+            cur.execute(
+                """
+                UPDATE transactions
+                SET category = %s,
+                    needs_categorization = FALSE,
+                    normalized_merchant = %s,
+                    categorization_source = 'manual'
+                WHERE user_id = %s
+                  AND id = ANY(%s)
+                  AND (
+                      needs_categorization IS TRUE
+                      OR category IS NULL
+                      OR btrim(category) = ''
+                      OR lower(btrim(category)) = 'others'
+                  )
+                RETURNING id
+                """,
+                (category, normalized, user_id, matching_ids),
+            )
+            updated_ids = [updated[0] for updated in cur.fetchall()]
+            if transaction_id not in updated_ids:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This transaction no longer needs categorization",
+                )
+        else:
+            cur.execute(
+                """
+                UPDATE transactions
+                SET category = %s,
+                    needs_categorization = FALSE,
+                    normalized_merchant = %s,
+                    categorization_source = 'manual'
+                WHERE id = %s AND user_id = %s
+                RETURNING id
+                """,
+                (category, normalized, transaction_id, user_id),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="Transaction was not found for this account")
+            updated_ids = [transaction_id]
+
+        if request.remember_merchant:
+            cur.execute(
+                """
+                INSERT INTO user_merchant_rules (user_id, normalized_merchant, display_merchant, category)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (user_id, normalized_merchant)
+                DO UPDATE SET display_merchant = EXCLUDED.display_merchant,
+                              category = EXCLUDED.category
+                """,
+                (user_id, normalized, display_name or normalized, category),
+            )
+
+        conn.commit()
+        return {
+            "status": "success",
+            "transaction_id": transaction_id,
+            "category": category,
+            "needs_categorization": False,
+            "categorization_source": "manual",
+            "merchant_rule_saved": bool(request.remember_merchant),
+            "transactions_updated": len(updated_ids),
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        logger.exception("Transaction category update failed for user %s", user_id)
+        raise HTTPException(status_code=500, detail="Transaction category could not be updated")
+
+
+@app.get("/merchant-rules", response_model=List[MerchantRuleOut])
+def list_merchant_rules(user_id: int = Depends(get_current_user_id), db=Depends(get_db)):
+    conn, cur = db
+    try:
+        cur.execute(
+            """
+            SELECT id, display_merchant, normalized_merchant, category
+            FROM user_merchant_rules
+            WHERE user_id = %s
+            ORDER BY display_merchant, id
+            """,
+            (user_id,),
+        )
+        return [
+            {
+                "id": row[0],
+                "merchant": row[1],
+                "normalized_merchant": row[2],
+                "category": row[3],
+            }
+            for row in cur.fetchall()
+        ]
+    except Exception:
+        conn.rollback()
+        logger.exception("Merchant rule listing failed for user %s", user_id)
+        raise HTTPException(status_code=500, detail="Merchant rules could not be loaded")
+
+
+@app.put("/merchant-rules/{rule_id}")
+def update_merchant_rule(
+    rule_id: int,
+    request: MerchantRuleUpdateRequest,
+    user_id: int = Depends(get_current_user_id),
+    db=Depends(get_db),
+):
+    category = (request.category or "").strip()
+    if category not in SUPPORTED_CATEGORIES:
+        raise HTTPException(status_code=422, detail="Choose a category from the supported list")
+    conn, cur = db
+    try:
+        cur.execute(
+            "UPDATE user_merchant_rules SET category = %s "
+            "WHERE id = %s AND user_id = %s RETURNING id",
+            (category, rule_id, user_id),
+        )
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Merchant rule was not found for this account")
+        conn.commit()
+        return {"status": "success", "rule_id": rule_id, "category": category}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        logger.exception("Merchant rule update failed for user %s", user_id)
+        raise HTTPException(status_code=500, detail="Merchant rule could not be updated")
+
+
+@app.delete("/merchant-rules/{rule_id}", response_model=StatusMessage)
+def delete_merchant_rule(
+    rule_id: int,
+    user_id: int = Depends(get_current_user_id),
+    db=Depends(get_db),
+):
+    conn, cur = db
+    try:
+        cur.execute(
+            "DELETE FROM user_merchant_rules WHERE id = %s AND user_id = %s RETURNING id",
+            (rule_id, user_id),
+        )
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Merchant rule was not found for this account")
+        conn.commit()
+        return {"message": "Merchant rule deleted"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        logger.exception("Merchant rule deletion failed for user %s", user_id)
+        raise HTTPException(status_code=500, detail="Merchant rule could not be deleted")
 
 
 @app.get("/category-breakdown", response_model=List[CategoryOut])
@@ -2093,14 +3607,29 @@ def _date_value(value):
     return value if isinstance(value, date) else None
 
 
-def build_dashboard_overview(rows, range_value="all"):
-    """Build existing dashboard sections from one user-scoped transaction read."""
+def build_dashboard_overview(
+    rows,
+    range_value="all",
+    *,
+    coverage_intervals=None,
+    account_currency=None,
+):
+    """Build existing dashboard sections from user-scoped transactions and coverage."""
+    confirmed_currency = account_currency if account_currency == "INR" else None
+    amount_unit = "INR" if confirmed_currency == "INR" else "amount units"
     start_date = get_date_filter(range_value)
     filtered_rows = []
     for row in rows:
         row_date = _date_value(row[0])
         if start_date is None or (row_date is not None and row_date >= start_date):
             filtered_rows.append(row)
+
+    coverage = summarize_statement_coverage(
+        coverage_intervals,
+        [row[0] for row in rows],
+    )
+    month_status_map = {item["month"]: item["status"] for item in coverage["months"]}
+    complete_month_set = set(coverage["complete_months"])
 
     total = sum(safe_number(row[2]) for row in filtered_rows)
     total_expense = sum(abs(safe_number(row[2])) for row in filtered_rows if row[2] is not None and row[2] < 0)
@@ -2119,7 +3648,7 @@ def build_dashboard_overview(rows, range_value="all"):
     description_totals = defaultdict(float)
     weekend_expense = 0.0
     for row in filtered_rows:
-        row_date, description, raw_amount, category = row
+        row_date, description, raw_amount, category = row[:4]
         amount = safe_number(raw_amount)
         row_date = _date_value(row_date)
         if row_date is not None:
@@ -2146,6 +3675,7 @@ def build_dashboard_overview(rows, range_value="all"):
             "total": amount,
             "income": monthly_income[(year, month)],
             "expenses": monthly_expenses[(year, month)],
+            "coverage_status": month_status_map.get(f"{year:04d}-{month:02d}", "uncovered"),
         }
         for (year, month), amount in sorted(monthly_totals.items())
     ]
@@ -2155,15 +3685,15 @@ def build_dashboard_overview(rows, range_value="all"):
         savings = total_income - total_expense
         ratio = savings / total_income * 100
         if savings >= 0:
-            insights.append(f"You saved {savings:,.0f} amount units this period ({ratio:.1f}% of income)")
+            insights.append(f"You saved {savings:,.0f} {amount_unit} this period ({ratio:.1f}% of income)")
         else:
-            insights.append(f"Warning: Overspent by {abs(savings):,.0f} amount units")
+            insights.append(f"Warning: Overspent by {abs(savings):,.0f} {amount_unit}")
         if total_expense / total_income * 100 > 80:
             insights.append("Warning: You are spending more than 80% of income")
 
     if category_totals:
         category, amount = max(category_totals.items(), key=lambda item: item[1])
-        insights.append(f"Highest expense category is {category} ({amount:,.0f} amount units)")
+        insights.append(f"Highest expense category is {category} ({amount:,.0f} {amount_unit})")
     if description_totals:
         top_descriptions = sorted(description_totals.items(), key=lambda item: item[1], reverse=True)[:3]
         insights.append(f"Top spending merchants: {', '.join(str(item[0]) for item in top_descriptions)}")
@@ -2174,13 +3704,28 @@ def build_dashboard_overview(rows, range_value="all"):
         default=None,
     )
     if largest:
-        insights.append(f"Largest single expense: {largest[1]} ({abs(largest[2]):,.0f} amount units)")
+        insights.append(f"Largest single expense: {largest[1]} ({abs(largest[2]):,.0f} {amount_unit})")
     if total_expense > 0 and weekend_expense / total_expense * 100 > 35:
         insights.append(f"Weekend spending is high ({weekend_expense / total_expense * 100:.1f}% of expenses)")
-    if monthly_expenses:
-        average_month = sum(monthly_expenses.values()) / len(monthly_expenses)
+    complete_period_expenses = []
+    for month_label in sorted(complete_month_set):
+        year, month = map(int, month_label.split("-"))
+        if start_date is not None and date(year, month, 1) < start_date:
+            continue
+        complete_period_expenses.append(monthly_expenses.get((year, month), 0.0))
+    if complete_period_expenses:
+        average_month = sum(complete_period_expenses) / len(complete_period_expenses)
         if average_month > 0:
-            insights.append(f"Average monthly spend: {average_month:,.0f} amount units")
+            month_count = len(complete_period_expenses)
+            month_label_word = "month" if month_count == 1 else "months"
+            insights.append(
+                f"Average monthly spend ({month_count} complete covered {month_label_word}, "
+                f"incl. confirmed zero-transaction months): {average_month:,.0f} {amount_unit}"
+            )
+    elif monthly_expenses:
+        insights.append(
+            "Statement coverage is incomplete; confirm statement periods before relying on monthly averages."
+        )
     if not insights:
         insights.append("No insights available for selected period")
 
@@ -2194,8 +3739,11 @@ def build_dashboard_overview(rows, range_value="all"):
         for row in rows
     ]
     forecast = monthly_spending_forecast(
-        [(row[0], row[2]) for row in rows if row[2] is not None and row[2] < 0]
+        [(row[0], row[2]) for row in rows if row[2] is not None and row[2] < 0],
+        coverage_intervals=coverage_intervals,
     )
+    if confirmed_currency == "INR":
+        forecast["currency"] = "Confirmed account currency: INR. No conversion is performed."
     anomalies = detect_unusual_spending(
         [(row[0], row[1], row[3], row[2]) for row in rows if row[2] is not None and row[2] < 0]
     )
@@ -2206,10 +3754,14 @@ def build_dashboard_overview(rows, range_value="all"):
         "insights": {"insights": insights},
         "transactions": transaction_rows[:10],
         "transactions_total": len(transaction_rows),
-        "available_categories": sorted({str(row[3] or "Others") for row in rows}),
+        "available_categories": list(SUPPORTED_CATEGORIES),
+        "needs_categorization_count": sum(
+            bool(row[5]) for row in filtered_rows if len(row) >= 6
+        ),
+        "account_currency": confirmed_currency,
+        "coverage": coverage,
         "forecast": forecast,
         "anomalies": anomalies,
-        "research_evaluation": get_research_evaluation_payload(),
     }
 
 
@@ -2223,14 +3775,36 @@ def dashboard_overview(
     try:
         cur.execute(
             """
-            SELECT date, description, amount, category
+            SELECT date, description, amount, category, id, needs_categorization
             FROM transactions
             WHERE user_id = %s
-            ORDER BY date DESC
+            ORDER BY date DESC, id DESC
             """,
             (user_id,),
         )
-        return build_dashboard_overview(cur.fetchall(), range)
+        rows = cur.fetchall()
+        cur.execute(
+            """
+            SELECT period_start, period_end
+            FROM user_statement_coverage
+            WHERE user_id = %s
+            ORDER BY period_start, period_end
+            """,
+            (user_id,),
+        )
+        coverage_rows = cur.fetchall()
+        cur.execute(
+            "SELECT account_currency FROM users WHERE id = %s",
+            (user_id,),
+        )
+        currency_row = cur.fetchone()
+        account_currency = currency_row[0] if currency_row else None
+        return build_dashboard_overview(
+            rows,
+            range,
+            coverage_intervals=coverage_rows,
+            account_currency=account_currency,
+        )
     except Exception:
         logger.exception("Dashboard overview failed")
         raise HTTPException(status_code=500, detail="Dashboard overview could not be loaded")
@@ -2241,7 +3815,18 @@ def expense_forecast(user_id: int = Depends(get_current_user_id), db=Depends(get
     conn, cur = db
     try:
         cur.execute("SELECT date, amount FROM transactions WHERE user_id = %s AND amount < 0 ORDER BY date", (user_id,))
-        return monthly_spending_forecast(cur.fetchall())
+        tx_rows = cur.fetchall()
+        cur.execute(
+            """
+            SELECT period_start, period_end
+            FROM user_statement_coverage
+            WHERE user_id = %s
+            ORDER BY period_start, period_end
+            """,
+            (user_id,),
+        )
+        coverage_rows = cur.fetchall()
+        return monthly_spending_forecast(tx_rows, coverage_intervals=coverage_rows)
     except Exception:
         logger.exception("Forecast calculation failed")
         raise HTTPException(status_code=500, detail="Forecast could not be calculated")
@@ -2257,18 +3842,3 @@ def unusual_spending(user_id: int = Depends(get_current_user_id), db=Depends(get
         logger.exception("Anomaly analysis failed")
         raise HTTPException(status_code=500, detail="Unusual spending analysis could not be calculated")
 
-
-@lru_cache(maxsize=1)
-def get_research_evaluation_payload():
-    """Compute fixed, user-independent synthetic metrics once per process."""
-    return {
-        "categorization": evaluate_categorization(categorize),
-        "anomaly_detection": evaluate_anomaly_detection(),
-        "data_scope": "Synthetic evaluation examples only; no user transactions are scored.",
-    }
-
-
-@app.get("/research-evaluation")
-def research_evaluation(user_id: int = Depends(get_current_user_id), db=Depends(get_db)):
-    """Return reproducible synthetic-data evaluation results for the demo."""
-    return get_research_evaluation_payload()
