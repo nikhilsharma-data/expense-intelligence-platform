@@ -17,7 +17,7 @@ from sklearn.metrics import confusion_matrix, precision_recall_fscore_support, a
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import Pipeline
 
-from research_evaluation import CATEGORIES
+from research.research_evaluation import CATEGORIES
 
 DATASET_SEED = 41032
 EXPLANATION_TEXT = "INDIAN OIL PETROL PUMP"

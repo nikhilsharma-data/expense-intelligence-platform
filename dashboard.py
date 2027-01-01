@@ -9,6 +9,7 @@ import plotly.express as px
 import requests
 import streamlit as st
 from api_config import resolve_expense_api_base_url
+from csv_export import safe_csv_bytes
 from transaction_explanations import format_categorization_explanation
 
 # ---------------------------------------------------
@@ -386,8 +387,6 @@ def reset_session():
     st.session_state.filtered_export_csv = None
     st.session_state.filtered_export_filter_signature = None
     st.session_state._active_statement_user_id = None
-    st.session_state.active_research_page = False
-    st.session_state.last_workspace_page = None
     st.session_state.pop("_pending_workspace_page", None)
     clear_statement_state()
     clear_categorization_widget_keys()
@@ -414,6 +413,7 @@ def clear_dashboard_widget_state():
         "transaction_page",
         "confirm_txn",
         "confirm_acct",
+        "delete_account_password",
     ):
         if widget_key in st.session_state:
             del st.session_state[widget_key]
@@ -460,10 +460,6 @@ if "role_access_token" not in st.session_state:
     st.session_state.role_access_token = None
 if "current_user_profile" not in st.session_state:
     st.session_state.current_user_profile = None
-if "active_research_page" not in st.session_state:
-    st.session_state.active_research_page = False
-if "last_workspace_page" not in st.session_state:
-    st.session_state.last_workspace_page = None
 if st.session_state.pop("_clear_dashboard_widget_state", False):
     clear_dashboard_widget_state()
 
@@ -682,8 +678,6 @@ if st.session_state.get("_active_statement_user_id") != st.session_state.user_id
     clear_categorization_widget_keys()
     st.session_state.filtered_export_csv = None
     st.session_state.filtered_export_filter_signature = None
-    st.session_state.active_research_page = False
-    st.session_state.last_workspace_page = None
     st.session_state.pop("_pending_workspace_page", None)
     st.session_state._active_statement_user_id = st.session_state.user_id
 
@@ -693,7 +687,6 @@ if st.session_state.get("_active_statement_user_id") != st.session_state.user_id
 def navigate_workspace(target_page):
     # Streamlit callbacks run before the keyed navigation widget is recreated.
     st.session_state.workspace_page = target_page
-    st.session_state.active_research_page = False
 
 
 with st.sidebar:
@@ -708,22 +701,12 @@ with st.sidebar:
     pending_page = st.session_state.pop("_pending_workspace_page", None)
     if pending_page in navigation:
         st.session_state["workspace_page"] = pending_page
-        st.session_state.active_research_page = False
-        st.session_state.last_workspace_page = pending_page
-    selected_page = st.radio(
+    page = st.radio(
         "Workspace",
         navigation,
         key="workspace_page",
         label_visibility="collapsed",
     )
-    if st.session_state.get("last_workspace_page") != selected_page:
-        st.session_state.active_research_page = False
-    st.session_state.last_workspace_page = selected_page
-    with st.expander("Academic research", expanded=False):
-        st.caption("Synthetic research results are separate from your transaction forecasts.")
-        if st.button("Research & Evaluation", key="open_research_page", use_container_width=True):
-            st.session_state.active_research_page = True
-    page = "Research" if st.session_state.get("active_research_page") else selected_page
     st.markdown("---")
     st.markdown(f"**{st.session_state.user_name or 'Account'}**")
     _sidebar_role_placeholder = st.empty()
@@ -762,7 +745,7 @@ header_import.button(
     args=("Import Statements",),
 )
 
-needs_overview = page in {"Overview", "Transactions", "Forecast & Alerts", "Settings", "Research"}
+needs_overview = page in {"Overview", "Transactions", "Forecast & Alerts", "Settings"}
 overview = {}
 if needs_overview:
     with st.spinner("Loading your financial overview..."):
@@ -776,7 +759,6 @@ recent_transactions = overview.get("transactions", [])
 coverage = overview.get("coverage", {})
 forecast = overview.get("forecast", {})
 anomalies = overview.get("anomalies", {})
-research_evaluation = overview.get("research_evaluation", {})
 transaction_count = int(overview.get("transactions_total", 0) or 0)
 needs_categorization_count = int(overview.get("needs_categorization_count", 0) or 0)
 category_options = overview.get("available_categories", [])
@@ -1285,7 +1267,7 @@ elif page == "Transactions":
                         st.write(rationale["message"])
                         if explanation.get("basis"):
                             st.caption(explanation["basis"])
-                    st.download_button("Export current page as CSV", export_frame.to_csv(index=False).encode("utf-8"), "transactions_page.csv", "text/csv")
+                    st.download_button("Export current page as CSV", safe_csv_bytes(export_frame), "transactions_page.csv", "text/csv")
                     if response.headers.get("X-Has-More") == "true":
                         st.caption("More results are available on the next page.")
                 else:
@@ -1303,7 +1285,7 @@ elif page == "Transactions":
             if response.status_code == 200:
                 export_rows = response.json()
                 export_frame = pd.DataFrame(export_rows, columns=["date", "description", "amount", "category"])
-                st.session_state.filtered_export_csv = export_frame.to_csv(index=False).encode("utf-8")
+                st.session_state.filtered_export_csv = safe_csv_bytes(export_frame)
                 st.success(f"Prepared {len(export_frame):,} filtered rows for export.")
             elif response.status_code == 401:
                 handle_unauthorized(response)
@@ -1946,48 +1928,42 @@ elif page == "Settings":
         with right:
             st.markdown("#### Delete account")
             st.error("This permanently deletes your account and its data; this action cannot be undone.")
-            if st.checkbox("Confirm permanent account deletion", key="confirm_acct") and st.button("Delete my account", key="del_acct", type="primary"):
-                try:
-                    response = requests.delete(f"{BASE_URL}/delete-account", headers=auth_headers(), timeout=REQUEST_TIMEOUT)
-                    if response.status_code == 200:
-                        reset_session()
-                        st.session_state["_clear_dashboard_widget_state"] = True
-                        st.success("Account deleted.")
-                        st.rerun()
-                    elif response.status_code == 401: handle_unauthorized(response)
-                    else: st.error(response_detail(response, "Deletion failed."))
-                except Exception: st.error("The account service could not be reached.")
-
-elif page == "Research":
-    st.caption("All scores on this page use synthetic examples only. They do not describe your transactions or establish real-world accuracy.")
-    evaluation = research_evaluation.get("categorization", {})
-    if evaluation.get("evaluation_size", 0) > 0:
-        st.subheader("Categorization · synthetic holdout")
-        st.caption(f"{evaluation.get('dataset_size')} examples · {evaluation.get('evaluation_label', '')} {evaluation.get('methodology', '')}")
-        method_names = {"keyword_rules_baseline": "Keyword rules", "multinomial_naive_bayes": "Multinomial Naive Bayes"}
-        rows = [{"Method": method_names.get(name, name), "Accuracy": metrics.get("accuracy"), "Macro precision": metrics.get("precision_macro"), "Macro recall": metrics.get("recall_macro"), "Macro F1": metrics.get("f1_macro"), "Examples": metrics.get("sample_count")} for name, metrics in evaluation.get("methods", {}).items()]
-        if rows: st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        independent = evaluation.get("independent_synthetic_holdout", {})
-        if independent.get("evaluation_size", 0):
-            st.markdown("#### Independently authored synthetic challenge set")
-            st.caption(f"{independent['evaluation_size']} manually labeled examples. {independent.get('methodology', '')}")
-            st.dataframe(pd.DataFrame([{"Method": method_names.get(name, name), "Accuracy": m.get("accuracy"), "Macro precision": m.get("precision_macro"), "Macro recall": m.get("recall_macro"), "Macro F1": m.get("f1_macro"), "Examples": m.get("sample_count")} for name, m in independent.get("methods", {}).items()]), use_container_width=True, hide_index=True)
-        with st.expander("Methodology and limits"):
-            st.write(evaluation.get("limitations", ""))
-    else:
-        st.info("Synthetic categorization evaluation metrics are unavailable.")
-    anomaly_evaluation = research_evaluation.get("anomaly_detection", {})
-    if anomaly_evaluation.get("evaluation_size", 0) and anomaly_evaluation.get("f1") is not None:
-        st.subheader("Unusual-spending detection · synthetic scenarios")
-        st.caption(anomaly_evaluation.get("methodology", ""))
-        metric_cols = st.columns(4)
-        for col, label, key in zip(metric_cols, ("Precision", "Recall", "F1", "Accuracy"), ("precision", "recall", "f1", "accuracy")):
-            col.metric(label, f"{anomaly_evaluation[key]:.1%}")
-        st.caption(f"Confusion counts: {anomaly_evaluation.get('confusion_matrix')}. {anomaly_evaluation.get('limitations', '')}")
-        with st.expander("Synthetic anomaly cases"):
-            st.dataframe(pd.DataFrame(anomaly_evaluation.get("cases", [])), use_container_width=True, hide_index=True)
-    else:
-        st.info("Synthetic anomaly evaluation metrics are unavailable.")
+            confirm_account_deletion = st.checkbox(
+                "Confirm permanent account deletion",
+                key="confirm_acct",
+            )
+            delete_account_password = st.text_input(
+                "Confirm with your current password",
+                type="password",
+                key="delete_account_password",
+                disabled=not confirm_account_deletion,
+            )
+            if confirm_account_deletion and st.button(
+                "Delete my account",
+                key="del_acct",
+                type="primary",
+            ):
+                if not delete_account_password:
+                    st.error("Enter your current password to confirm account deletion.")
+                else:
+                    try:
+                        response = requests.delete(
+                            f"{BASE_URL}/delete-account",
+                            headers=auth_headers(),
+                            json={"password": delete_account_password},
+                            timeout=REQUEST_TIMEOUT,
+                        )
+                        if response.status_code == 200:
+                            reset_session()
+                            st.session_state["_clear_dashboard_widget_state"] = True
+                            st.success("Account deleted.")
+                            st.rerun()
+                        elif response.status_code == 401:
+                            handle_unauthorized(response)
+                        else:
+                            st.error(response_detail(response, "Deletion failed."))
+                    except Exception:
+                        st.error("The account service could not be reached.")
 
 elif page == "Admin Portal":
     st.caption("Read-only system administration. Every view is protected by server-side administrator authorization.")

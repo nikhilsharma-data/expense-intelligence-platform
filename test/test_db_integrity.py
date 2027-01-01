@@ -324,22 +324,30 @@ def test_transaction_delete_is_scoped_to_the_supplied_authenticated_user_id():
     assert result == {"message": "Transactions deleted successfully"}
 
 
-def test_account_deletion_rolls_back_if_user_delete_fails():
+def test_account_deletion_rolls_back_if_user_delete_fails(monkeypatch):
     conn = MagicMock()
     cur = MagicMock()
-    cur.execute.side_effect = [None, None, RuntimeError("simulated user delete failure")]
+    cur.fetchone.return_value = ("stored-bcrypt-hash",)
+    cur.execute.side_effect = [None, None, None, RuntimeError("simulated user delete failure")]
+    monkeypatch.setattr(main, "verify_password", lambda _plain, _stored: True)
 
     with pytest.raises(HTTPException) as error:
-        main.delete_account(user_id=41, db=(conn, cur))
+        main.delete_account(
+            main.DeleteAccountRequest(password="current-password"),
+            user_id=41,
+            db=(conn, cur),
+        )
 
     assert error.value.status_code == 500
-    assert cur.execute.call_count == 3
+    assert cur.execute.call_count == 4
     assert cur.execute.call_args_list[0].args[1] == (41,)
     assert cur.execute.call_args_list[1].args[1] == (41,)
     assert cur.execute.call_args_list[2].args[1] == (41,)
-    assert "DELETE FROM user_statement_coverage WHERE user_id = %s" in cur.execute.call_args_list[0].args[0]
-    assert "DELETE FROM transactions WHERE user_id = %s" in cur.execute.call_args_list[1].args[0]
-    assert "DELETE FROM users WHERE id = %s" in cur.execute.call_args_list[2].args[0]
+    assert cur.execute.call_args_list[3].args[1] == (41,)
+    assert "SELECT password_hash" in cur.execute.call_args_list[0].args[0]
+    assert "DELETE FROM user_statement_coverage WHERE user_id = %s" in cur.execute.call_args_list[1].args[0]
+    assert "DELETE FROM transactions WHERE user_id = %s" in cur.execute.call_args_list[2].args[0]
+    assert "DELETE FROM users WHERE id = %s" in cur.execute.call_args_list[3].args[0]
     conn.rollback.assert_called_once()
     conn.commit.assert_not_called()
 
