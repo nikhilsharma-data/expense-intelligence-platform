@@ -258,6 +258,8 @@ The input CSV must contain `date` and signed `amount` columns (expenses negative
 
 See [`docs/LOCAL_SETUP_AND_VALIDATION.md`](docs/LOCAL_SETUP_AND_VALIDATION.md) for the complete validation record.
 
+GitHub Actions runs the non-PostgreSQL safe suite on pushes to `Dev`, `test`, and `main`, and on pull requests targeting `test` or `main`. PostgreSQL integration tests remain opt-in and are not run against a shared or production database by CI.
+
 Run the non-PostgreSQL safe test suite (excluding `integration`-marked tests defined in `pytest.ini`):
 
 ```powershell
