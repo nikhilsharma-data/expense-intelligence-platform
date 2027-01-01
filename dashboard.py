@@ -9,6 +9,7 @@ import plotly.express as px
 import requests
 import streamlit as st
 from api_config import resolve_expense_api_base_url
+from csv_export import safe_csv_bytes
 from transaction_explanations import format_categorization_explanation
 
 # ---------------------------------------------------
@@ -414,6 +415,7 @@ def clear_dashboard_widget_state():
         "transaction_page",
         "confirm_txn",
         "confirm_acct",
+        "delete_account_password",
     ):
         if widget_key in st.session_state:
             del st.session_state[widget_key]
@@ -1285,7 +1287,7 @@ elif page == "Transactions":
                         st.write(rationale["message"])
                         if explanation.get("basis"):
                             st.caption(explanation["basis"])
-                    st.download_button("Export current page as CSV", export_frame.to_csv(index=False).encode("utf-8"), "transactions_page.csv", "text/csv")
+                    st.download_button("Export current page as CSV", safe_csv_bytes(export_frame), "transactions_page.csv", "text/csv")
                     if response.headers.get("X-Has-More") == "true":
                         st.caption("More results are available on the next page.")
                 else:
@@ -1303,7 +1305,7 @@ elif page == "Transactions":
             if response.status_code == 200:
                 export_rows = response.json()
                 export_frame = pd.DataFrame(export_rows, columns=["date", "description", "amount", "category"])
-                st.session_state.filtered_export_csv = export_frame.to_csv(index=False).encode("utf-8")
+                st.session_state.filtered_export_csv = safe_csv_bytes(export_frame)
                 st.success(f"Prepared {len(export_frame):,} filtered rows for export.")
             elif response.status_code == 401:
                 handle_unauthorized(response)
@@ -1946,17 +1948,42 @@ elif page == "Settings":
         with right:
             st.markdown("#### Delete account")
             st.error("This permanently deletes your account and its data; this action cannot be undone.")
-            if st.checkbox("Confirm permanent account deletion", key="confirm_acct") and st.button("Delete my account", key="del_acct", type="primary"):
-                try:
-                    response = requests.delete(f"{BASE_URL}/delete-account", headers=auth_headers(), timeout=REQUEST_TIMEOUT)
-                    if response.status_code == 200:
-                        reset_session()
-                        st.session_state["_clear_dashboard_widget_state"] = True
-                        st.success("Account deleted.")
-                        st.rerun()
-                    elif response.status_code == 401: handle_unauthorized(response)
-                    else: st.error(response_detail(response, "Deletion failed."))
-                except Exception: st.error("The account service could not be reached.")
+            confirm_account_deletion = st.checkbox(
+                "Confirm permanent account deletion",
+                key="confirm_acct",
+            )
+            delete_account_password = st.text_input(
+                "Confirm with your current password",
+                type="password",
+                key="delete_account_password",
+                disabled=not confirm_account_deletion,
+            )
+            if confirm_account_deletion and st.button(
+                "Delete my account",
+                key="del_acct",
+                type="primary",
+            ):
+                if not delete_account_password:
+                    st.error("Enter your current password to confirm account deletion.")
+                else:
+                    try:
+                        response = requests.delete(
+                            f"{BASE_URL}/delete-account",
+                            headers=auth_headers(),
+                            json={"password": delete_account_password},
+                            timeout=REQUEST_TIMEOUT,
+                        )
+                        if response.status_code == 200:
+                            reset_session()
+                            st.session_state["_clear_dashboard_widget_state"] = True
+                            st.success("Account deleted.")
+                            st.rerun()
+                        elif response.status_code == 401:
+                            handle_unauthorized(response)
+                        else:
+                            st.error(response_detail(response, "Deletion failed."))
+                    except Exception:
+                        st.error("The account service could not be reached.")
 
 elif page == "Research":
     st.caption("All scores on this page use synthetic examples only. They do not describe your transactions or establish real-world accuracy.")
