@@ -113,8 +113,13 @@ Executed using Python `3.11.9` with the optional research dependencies listed in
 
 Covers `research/tests/test_categorization_models.py`, `research/tests/test_forecasting_research.py`, and `research/tests/test_research_evaluation.py`. For independent `.venv-research` setup, see [`../research/README.md`](../research/README.md).
 
-### 3. PostgreSQL Integration Suite (Prior Recorded Run — Not Rerun in Viva Cleanup)
+### 3. PostgreSQL Integration Suite
 
+GitHub Actions provisions a disposable PostgreSQL instance on the runner and creates only the explicitly named `expense_intelligence_test` database. The workflow sets `RUN_POSTGRES_INTEGRATION=1`, `ALLOW_TEST_DB_DESTRUCTIVE_SETUP=1`, and `TEST_DATABASE_URL` for that job only.
+
+The integration-test connector independently verifies the exact database name, port `5432`, and loopback server address before connecting. It rejects non-loopback targets, libpq host/service overrides, unexpected schema names, and non-empty public schemas. Test fixtures create uniquely named temporary schemas and drop them without cascading cleanup. **The CI integration job never connects to Neon or any deployed application database.**
+
+Historical local validation recorded:
 - **Recorded result:** `44 passed` against an isolated local PostgreSQL test database using uniquely named temporary schemas.
 - **Integration modules in `test/`:**
   - `test_db_integration.py`

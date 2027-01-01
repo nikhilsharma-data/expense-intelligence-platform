@@ -111,6 +111,12 @@ class LoginRequest(BaseModel):
     email: str
     password: str
     
+class DeleteAccountRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    password: str
+
+
 class ForgotPasswordRequest(BaseModel):
     email: str
 
@@ -3024,10 +3030,38 @@ def delete_transactions(user_id: int = Depends(get_current_user_id), db=Depends(
 
 
 @app.delete("/delete-account", response_model=StatusMessage)
-def delete_account(user_id: int = Depends(get_current_user_id), db=Depends(get_db)):
+def delete_account(
+    confirmation: DeleteAccountRequest,
+    user_id: int = Depends(get_current_user_id),
+    db=Depends(get_db),
+):
     conn, cur = db
+    validate_required_text(confirmation.password, "Password")
 
     try:
+        # Lock the account row while verifying credentials and performing deletion.
+        # A concurrent password reset cannot race this destructive operation.
+        cur.execute(
+            """
+            SELECT password_hash
+            FROM users
+            WHERE id = %s AND is_active IS TRUE
+            FOR UPDATE
+            """,
+            (user_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Account is no longer available")
+
+        try:
+            password_matches = verify_password(confirmation.password, row[0])
+        except (TypeError, ValueError):
+            password_matches = False
+
+        if not password_matches:
+            raise HTTPException(status_code=403, detail="Password confirmation failed")
+
         cur.execute("DELETE FROM user_statement_coverage WHERE user_id = %s", (user_id,))
         cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
         cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
@@ -3036,6 +3070,9 @@ def delete_account(user_id: int = Depends(get_current_user_id), db=Depends(get_d
         logger.info("Account and transactions deleted for user %s", user_id)
         return {"message": "Account deleted successfully"}
 
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception:
         conn.rollback()
         logger.exception("Delete account failed")

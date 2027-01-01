@@ -6,13 +6,13 @@ Architecture: **Streamlit** (`dashboard.py`) -> **FastAPI** (`main.py`) -> **Pos
 
 ## Features
 
-- **Authentication & account isolation:** Signup, login, logout, bcrypt password hashing, expiring HS256 JWT bearer tokens, `token_version` session revocation, Resend-based password recovery, and user-scoped data ownership on every query and mutation.
+- **Authentication & account isolation:** Signup, login, logout, bcrypt password hashing, expiring HS256 JWT bearer tokens, `token_version` session revocation, Resend-based password recovery, password-confirmed account deletion, and user-scoped data ownership on every query and mutation.
 - **Read-only Admin Portal:** Database-backed `role` (`user`/`admin`) and `is_active` flags with `GET /me`, aggregate `GET /admin/overview`, and searchable/paginated `GET /admin/users`. Role and activation mutations are not exposed via HTTP.
 - **Multi-format statement ingestion:** `CSV`, `TSV`, `XLS` (`xlrd`), `XLSX` (`openpyxl`), `HTML`/`HTM` tables (`lxml`), and text-based `PDF` statements (`pdfplumber` primary with `pypdf` cross-validation and fallback; 100-page limit; scanned/image-only PDFs rejected).
 - **Preview-first import workflow:** Server-side read-only preview (`preview_only=true`), inline invalid-row correction or explicit exclusion, duplicate-candidate review (suggestions only; repeated legitimate transactions are preserved), **Append** and **Replace** modes, statement-level currency confirmation (`users.account_currency`), and statement coverage confirmation before commit.
 - **Merchant rules & manual categorization:** 19 supported categories (`SUPPORTED_CATEGORIES`), user-scoped saved merchant rules (`user_merchant_rules`), manual categorization review queue (`PUT /transactions/{transaction_id}/category`), forward-only rule editing/deletion (`GET`/`PUT`/`DELETE /merchant-rules`), and provenance-aware categorization explanations (`transaction_explanations.py`).
 - **Statement coverage & zero-transaction periods:** Persistent `user_statement_coverage` intervals recorded from reliable extracted metadata or explicit user confirmation, including confirmed zero-transaction months (`POST /statement-coverage`). Missing/uncovered months remain unknown and are never treated as zero spending.
-- **Coverage-aware analytics & UI:** Overview KPIs, strict 4-column `Recent transactions` and `Transactions` tables/CSV exports, coverage-aware monthly spend averages, Plotly cashflow and category distribution charts (with a wrapping HTML chip legend below the donut chart), coverage-gated 1-month expense forecast, robust median/MAD unusual-spending alerts, and account-management controls.
+- **Coverage-aware analytics & UI:** Overview KPIs, strict 4-column `Recent transactions` and `Transactions` tables/CSV exports (spreadsheet-formula-safe), coverage-aware monthly spend averages, Plotly cashflow and category distribution charts (with a wrapping HTML chip legend below the donut chart), coverage-gated 1-month expense forecast, robust median/MAD unusual-spending alerts, and account-management controls.
 - **Isolated academic research:** Experimental LIME, Multinomial Naive Bayes, Logistic Regression, and ARIMA evaluations live under [`research/`](research/README.md) and are **not** production categorization or forecasting features.
 
 ## Technology
@@ -277,6 +277,13 @@ The input CSV must contain `date` and signed `amount` columns (expenses negative
 ## Automated Testing
 
 See [`docs/LOCAL_SETUP_AND_VALIDATION.md`](docs/LOCAL_SETUP_AND_VALIDATION.md) for the complete validation record.
+
+GitHub Actions runs two separate suites on pushes to `Dev`, `test`, and `main`, and on pull requests targeting `test` or `main`:
+
+- The non-PostgreSQL safe suite runs with `pytest -m "not integration"`.
+- The PostgreSQL integration suite provisions a fresh local PostgreSQL database named `expense_intelligence_test` on the runner, enables the two explicit integration-test opt-ins, and runs `pytest -m integration`.
+
+The integration tests validate the exact database name, port, and loopback server address before opening connections. They use uniquely named temporary schemas and guarded cleanup. CI never connects to Neon, Render, Streamlit Cloud, or any shared/production database.
 
 Run the non-PostgreSQL safe test suite (excluding `integration`-marked tests defined in `pytest.ini`):
 
