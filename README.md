@@ -278,7 +278,12 @@ The input CSV must contain `date` and signed `amount` columns (expenses negative
 
 See [`docs/LOCAL_SETUP_AND_VALIDATION.md`](docs/LOCAL_SETUP_AND_VALIDATION.md) for the complete validation record.
 
-GitHub Actions runs the non-PostgreSQL safe suite on pushes to `Dev`, `test`, and `main`, and on pull requests targeting `test` or `main`. PostgreSQL integration tests remain opt-in and are not run against a shared or production database by CI.
+GitHub Actions runs two separate suites on pushes to `Dev`, `test`, and `main`, and on pull requests targeting `test` or `main`:
+
+- The non-PostgreSQL safe suite runs with `pytest -m "not integration"`.
+- The PostgreSQL integration suite provisions a fresh local PostgreSQL database named `expense_intelligence_test` on the runner, enables the two explicit integration-test opt-ins, and runs `pytest -m integration`.
+
+The integration tests validate the exact database name, port, and loopback server address before opening connections. They use uniquely named temporary schemas and guarded cleanup. CI never connects to Neon, Render, Streamlit Cloud, or any shared/production database.
 
 Run the non-PostgreSQL safe test suite (excluding `integration`-marked tests defined in `pytest.ini`):
 

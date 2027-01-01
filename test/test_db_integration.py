@@ -137,6 +137,7 @@ def test_schema():
                     name TEXT NOT NULL,
                     email TEXT UNIQUE NOT NULL,
                     password_hash TEXT NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     account_currency TEXT NULL DEFAULT 'INR'
                         CHECK (account_currency IS NULL OR account_currency = 'INR')
                 )
@@ -244,7 +245,7 @@ def seeded_users(test_schema):
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO users (name, email, password_hash) VALUES (%s, %s, %s) RETURNING id",
-                ("Test User One", f"one-{suffix}@example.invalid", "synthetic-hash"),
+                ("Test User One", f"one-{suffix}@example.invalid", main.hash_password("integration-current-password")),
             )
             first_id = cur.fetchone()[0]
             cur.execute(
@@ -416,7 +417,11 @@ def test_account_deletion_failure_preserves_user_and_transactions(test_schema, s
     try:
         handler_conn = _connect(schema)
         with pytest.raises(HTTPException) as error:
-            main.delete_account(user_id=user_id, db=(handler_conn, handler_conn.cursor()))
+            main.delete_account(
+                confirmation=main.DeleteAccountRequest(password="integration-current-password"),
+                user_id=user_id,
+                db=(handler_conn, handler_conn.cursor()),
+            )
         assert error.value.status_code == 500
         observer = _connect(schema)
         try:
