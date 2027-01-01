@@ -1,0 +1,6 @@
+# Optional academic research dependencies (kept separate from production requirements.txt).
+# Install into an isolated .venv-research environment after requirements-dev.txt.
+scikit-learn==1.7.2
+lime==0.2.0.1
+statsmodels==0.15.0
+scipy==1.17.1
