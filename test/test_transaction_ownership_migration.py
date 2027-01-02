@@ -21,14 +21,32 @@ pytestmark = [
 
 EXPECTED_LOCAL_HOST = "localhost"
 EXPECTED_LOCAL_DATABASE = "expense_intelligence_test"
-EXPECTED_NEON_DEV_HOST = "ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech"
-EXPECTED_NEON_DEV_HOST_PREFIX = "ep-wandering-tree-aoqnshf0"
+EXPECTED_NEON_DEV_HOST_ENV = "EXPECTED_NEON_DEV_HOST"
 EXPECTED_NEON_DEV_DATABASE = "neondb"
 EXPECTED_PORT = 5432
+_DIRECT_NEON_HOST_RE = re.compile(r"^ep-[a-z0-9-]+(?:\.[a-z0-9-]+)+\.neon\.tech$")
 
 migration = importlib.import_module(
     "scripts.migrations.001_transaction_ownership"
 )
+
+
+def _configured_neon_dev_host():
+    """Read and strictly validate the explicitly configured direct Neon DEV hostname."""
+    expected = (os.getenv(EXPECTED_NEON_DEV_HOST_ENV) or "").strip().lower()
+    if not expected:
+        raise RuntimeError(
+            "Refusing Neon DEV target: EXPECTED_NEON_DEV_HOST must be explicitly configured"
+        )
+    if "-pooler" in expected:
+        raise RuntimeError(
+            "Refusing pooled endpoint in EXPECTED_NEON_DEV_HOST; configure a direct Neon DEV host"
+        )
+    if not _DIRECT_NEON_HOST_RE.fullmatch(expected):
+        raise RuntimeError(
+            "Refusing invalid EXPECTED_NEON_DEV_HOST; expected a direct Neon endpoint hostname"
+        )
+    return expected
 
 
 def _validated_test_url():
@@ -77,9 +95,10 @@ def _validated_test_url():
         raise RuntimeError(
             "Refusing pooled Neon endpoint; use the direct non-pooler Neon DEV hostname"
         )
-    if not host.startswith(EXPECTED_NEON_DEV_HOST_PREFIX) or host != EXPECTED_NEON_DEV_HOST:
+    expected_host = _configured_neon_dev_host()
+    if host != expected_host:
         raise RuntimeError(
-            "Refusing unrecognized database host; only the verified direct Neon DEV endpoint is allowed"
+            "Refusing unrecognized database host; TEST_DATABASE_URL host does not match EXPECTED_NEON_DEV_HOST"
         )
     if database != EXPECTED_NEON_DEV_DATABASE:
         raise RuntimeError(

@@ -12,18 +12,30 @@ _guard_spec = importlib.util.spec_from_file_location("_migration_001_guard_for_u
 _guard = importlib.util.module_from_spec(_guard_spec)
 _guard_spec.loader.exec_module(_guard)
 
+SYNTHETIC_DEV_HOST = "ep-synthetic-dev-000000.c-1.example-region.aws.neon.tech"
+
 
 def _clear_guard_env(monkeypatch):
     for name in (
         "TEST_DATABASE_URL",
         "ALLOW_TEST_DB_DESTRUCTIVE_SETUP",
         "ALLOW_NEON_DEV_SCHEMA_TESTS",
+        "EXPECTED_NEON_DEV_HOST",
         "PGSSLMODE",
         "PGHOSTADDR",
         "PGSERVICE",
         "PGSERVICEFILE",
     ):
         monkeypatch.delenv(name, raising=False)
+
+
+def _enable_neon_dev_env(monkeypatch, *, expected_host=SYNTHETIC_DEV_HOST):
+    _clear_guard_env(monkeypatch)
+    monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
+    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
+    monkeypatch.setenv("PGSSLMODE", "require")
+    if expected_host is not None:
+        monkeypatch.setenv("EXPECTED_NEON_DEV_HOST", expected_host)
 
 
 @pytest.mark.parametrize(
@@ -64,15 +76,12 @@ def test_local_mode_rejects_bad_urls(monkeypatch, bad_url):
 @pytest.mark.parametrize(
     "url",
     [
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}/neondb",
     ],
 )
-def test_neon_dev_mode_accepts_only_explicit_direct_dev_endpoint(monkeypatch, url):
-    _clear_guard_env(monkeypatch)
-    monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
-    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
-    monkeypatch.setenv("PGSSLMODE", "require")
+def test_neon_dev_mode_accepts_only_explicit_configured_direct_dev_endpoint(monkeypatch, url):
+    _enable_neon_dev_env(monkeypatch, expected_host=SYNTHETIC_DEV_HOST.upper())
     monkeypatch.setenv("TEST_DATABASE_URL", url)
 
     assert _guard._validated_test_url() == (url, "neon_dev")
@@ -81,13 +90,39 @@ def test_neon_dev_mode_accepts_only_explicit_direct_dev_endpoint(monkeypatch, ur
 def test_neon_dev_mode_rejects_missing_opt_in(monkeypatch):
     _clear_guard_env(monkeypatch)
     monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
+    monkeypatch.setenv("EXPECTED_NEON_DEV_HOST", SYNTHETIC_DEV_HOST)
     monkeypatch.setenv("PGSSLMODE", "require")
     monkeypatch.setenv(
         "TEST_DATABASE_URL",
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
     )
 
     with pytest.raises(RuntimeError, match="ALLOW_NEON_DEV_SCHEMA_TESTS=1"):
+        _guard._validated_test_url()
+
+
+@pytest.mark.parametrize(
+    ("expected_host", "expected_match"),
+    [
+        (None, "EXPECTED_NEON_DEV_HOST must be explicitly configured"),
+        ("", "EXPECTED_NEON_DEV_HOST must be explicitly configured"),
+        ("   ", "EXPECTED_NEON_DEV_HOST must be explicitly configured"),
+        ("ep-synthetic-dev-000000-pooler.c-1.example-region.aws.neon.tech", "pooled"),
+        ("*.neon.tech", "invalid EXPECTED_NEON_DEV_HOST"),
+        ("postgresql://ep-synthetic-dev-000000.c-1.example-region.aws.neon.tech", "invalid EXPECTED_NEON_DEV_HOST"),
+        ("ep-synthetic-dev-000000.attacker.invalid", "invalid EXPECTED_NEON_DEV_HOST"),
+    ],
+)
+def test_neon_dev_mode_fails_closed_when_expected_host_missing_or_invalid(
+    monkeypatch, expected_host, expected_match
+):
+    _enable_neon_dev_env(monkeypatch, expected_host=expected_host)
+    monkeypatch.setenv(
+        "TEST_DATABASE_URL",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
+    )
+
+    with pytest.raises(RuntimeError, match=expected_match):
         _guard._validated_test_url()
 
 
@@ -96,53 +131,53 @@ def test_neon_dev_mode_rejects_missing_opt_in(monkeypatch):
     [
         # Pooled DEV endpoint must be rejected
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0-pooler.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
+            "postgresql://user:pass@ep-synthetic-dev-000000-pooler.c-1.example-region.aws.neon.tech:5432/neondb",
             "pooled",
         ),
         # Neon PROD-like endpoint must be rejected
         (
-            "postgresql://user:pass@ep-prod-primary-999999.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
-            "unrecognized",
+            "postgresql://user:pass@ep-prod-primary-999999.c-1.example-region.aws.neon.tech:5432/neondb",
+            "does not match EXPECTED_NEON_DEV_HOST",
         ),
         # Unrecognized Neon endpoint must be rejected
         (
             "postgresql://user:pass@ep-other-random-12345.us-east-2.aws.neon.tech:5432/neondb",
-            "unrecognized",
+            "does not match EXPECTED_NEON_DEV_HOST",
         ),
         # Prefix spoofing must be rejected
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0-evil.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
-            "unrecognized",
+            "postgresql://user:pass@ep-synthetic-dev-000000-evil.c-1.example-region.aws.neon.tech:5432/neondb",
+            "does not match EXPECTED_NEON_DEV_HOST",
         ),
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.attacker.invalid:5432/neondb",
-            "unrecognized",
+            "postgresql://user:pass@ep-synthetic-dev-000000.attacker.invalid:5432/neondb",
+            "does not match EXPECTED_NEON_DEV_HOST",
         ),
         # Wrong database or path traversal
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/postgres",
+            f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/postgres",
             "neondb",
         ),
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb/extra",
+            f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb/extra",
             "neondb",
         ),
         # Wrong or zero port rejected (omitted port defaults to 5432)
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5433/neondb",
+            f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5433/neondb",
             "5432",
         ),
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:0/neondb",
+            f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:0/neondb",
             "5432",
         ),
         # Query params and fragment rejected
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb?sslmode=require",
+            f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb?sslmode=require",
             "query",
         ),
         (
-            "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb#anchor",
+            f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb#anchor",
             "fragment",
         ),
     ],
@@ -150,10 +185,7 @@ def test_neon_dev_mode_rejects_missing_opt_in(monkeypatch):
 def test_neon_dev_mode_rejects_prod_pooled_unknown_and_malformed_targets(
     monkeypatch, bad_url, expected_match
 ):
-    _clear_guard_env(monkeypatch)
-    monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
-    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
-    monkeypatch.setenv("PGSSLMODE", "require")
+    _enable_neon_dev_env(monkeypatch)
     monkeypatch.setenv("TEST_DATABASE_URL", bad_url)
 
     with pytest.raises(RuntimeError, match=expected_match):
@@ -162,14 +194,14 @@ def test_neon_dev_mode_rejects_prod_pooled_unknown_and_malformed_targets(
 
 @pytest.mark.parametrize("bad_ssl", [None, "", "disable", "allow", "prefer", "verify-full"])
 def test_neon_dev_mode_requires_pgsslmode_require(monkeypatch, bad_ssl):
-    _clear_guard_env(monkeypatch)
-    monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
-    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
-    if bad_ssl is not None:
+    _enable_neon_dev_env(monkeypatch)
+    if bad_ssl is None:
+        monkeypatch.delenv("PGSSLMODE", raising=False)
+    else:
         monkeypatch.setenv("PGSSLMODE", bad_ssl)
     monkeypatch.setenv(
         "TEST_DATABASE_URL",
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
     )
 
     with pytest.raises(RuntimeError, match="PGSSLMODE=require"):
@@ -178,14 +210,11 @@ def test_neon_dev_mode_requires_pgsslmode_require(monkeypatch, bad_ssl):
 
 @pytest.mark.parametrize("override", ["PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"])
 def test_guard_rejects_libpq_overrides_in_both_modes(monkeypatch, override):
-    _clear_guard_env(monkeypatch)
-    monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
-    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
-    monkeypatch.setenv("PGSSLMODE", "require")
+    _enable_neon_dev_env(monkeypatch)
     monkeypatch.setenv(override, "override-value")
     for url in (
         "postgresql://user:pass@localhost:5432/expense_intelligence_test",
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
     ):
         monkeypatch.setenv("TEST_DATABASE_URL", url)
         with pytest.raises(RuntimeError, match="libpq"):
@@ -193,12 +222,11 @@ def test_guard_rejects_libpq_overrides_in_both_modes(monkeypatch, override):
 
 
 def test_guard_requires_destructive_setup_opt_in(monkeypatch):
-    _clear_guard_env(monkeypatch)
-    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
-    monkeypatch.setenv("PGSSLMODE", "require")
+    _enable_neon_dev_env(monkeypatch)
+    monkeypatch.delenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", raising=False)
     monkeypatch.setenv(
         "TEST_DATABASE_URL",
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
     )
     with pytest.raises(RuntimeError, match="ALLOW_TEST_DB_DESTRUCTIVE_SETUP=1"):
         _guard._validated_test_url()
@@ -224,13 +252,10 @@ def test_assert_public_setup_allowed_enforces_local_empty_and_preserves_neon_dev
 
 
 def test_connect_enforces_strict_test_schema_isolation(monkeypatch):
-    _clear_guard_env(monkeypatch)
-    monkeypatch.setenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP", "1")
-    monkeypatch.setenv("ALLOW_NEON_DEV_SCHEMA_TESTS", "1")
-    monkeypatch.setenv("PGSSLMODE", "require")
+    _enable_neon_dev_env(monkeypatch)
     monkeypatch.setenv(
         "TEST_DATABASE_URL",
-        "postgresql://user:pass@ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech:5432/neondb",
+        f"postgresql://user:pass@{SYNTHETIC_DEV_HOST}:5432/neondb",
     )
 
     def _mock_conn(identity_row, current_schema_val=None):
