@@ -19,7 +19,11 @@ pytestmark = [
     ),
 ]
 
-EXPECTED_DATABASE = "expense_intelligence_test"
+EXPECTED_LOCAL_HOST = "localhost"
+EXPECTED_LOCAL_DATABASE = "expense_intelligence_test"
+EXPECTED_NEON_DEV_HOST = "ep-wandering-tree-aoqnshf0.c-2.ap-southeast-1.aws.neon.tech"
+EXPECTED_NEON_DEV_HOST_PREFIX = "ep-wandering-tree-aoqnshf0"
+EXPECTED_NEON_DEV_DATABASE = "neondb"
 EXPECTED_PORT = 5432
 
 migration = importlib.import_module(
@@ -28,6 +32,10 @@ migration = importlib.import_module(
 
 
 def _validated_test_url():
+    """Validate TEST_DATABASE_URL strictly for local mode or explicit Neon DEV mode.
+
+    Returns (dsn, mode) where mode is "local" or "neon_dev".
+    """
     if os.getenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP") != "1":
         raise RuntimeError(
             "Set ALLOW_TEST_DB_DESTRUCTIVE_SETUP=1 to create isolated test objects"
@@ -42,31 +50,70 @@ def _validated_test_url():
     try:
         parsed = urlsplit(dsn)
         database = unquote(parsed.path.lstrip("/"))
-        port = parsed.port
+        effective_port = 5432 if parsed.port is None else parsed.port
+        host = (parsed.hostname or "").lower()
     except (TypeError, ValueError):
         raise RuntimeError("TEST_DATABASE_URL is not a valid PostgreSQL URL") from None
     if parsed.query or parsed.fragment:
         raise RuntimeError("TEST_DATABASE_URL must not contain query parameters or a fragment")
-    if (
-        parsed.scheme not in {"postgres", "postgresql"}
-        or parsed.hostname != "localhost"
-        or port != EXPECTED_PORT
-        or database != EXPECTED_DATABASE
-    ):
+    if parsed.scheme not in {"postgres", "postgresql"} or effective_port != EXPECTED_PORT:
         raise RuntimeError(
-            "Refusing database target; expected localhost:5432/expense_intelligence_test"
+            "Refusing database target; expected postgres(ql):// on port 5432"
         )
-    return dsn
+
+    if host == EXPECTED_LOCAL_HOST:
+        if database != EXPECTED_LOCAL_DATABASE:
+            raise RuntimeError(
+                "Refusing database target; expected localhost:5432/expense_intelligence_test"
+            )
+        return dsn, "local"
+
+    if os.getenv("ALLOW_NEON_DEV_SCHEMA_TESTS") != "1":
+        raise RuntimeError(
+            "Refusing non-local database target; set ALLOW_NEON_DEV_SCHEMA_TESTS=1 only "
+            "for the verified direct Neon DEV endpoint"
+        )
+    if "-pooler" in host:
+        raise RuntimeError(
+            "Refusing pooled Neon endpoint; use the direct non-pooler Neon DEV hostname"
+        )
+    if not host.startswith(EXPECTED_NEON_DEV_HOST_PREFIX) or host != EXPECTED_NEON_DEV_HOST:
+        raise RuntimeError(
+            "Refusing unrecognized database host; only the verified direct Neon DEV endpoint is allowed"
+        )
+    if database != EXPECTED_NEON_DEV_DATABASE:
+        raise RuntimeError(
+            "Refusing Neon DEV database name; expected neondb"
+        )
+    if os.getenv("PGSSLMODE") != "require":
+        raise RuntimeError(
+            "Refusing Neon DEV connection unless PGSSLMODE=require is set separately"
+        )
+    return dsn, "neon_dev"
 
 
-def _connect(schema=None):
-    # Recheck the explicit URL and destructive-setup opt-in for every connection.
-    dsn = _validated_test_url()
+def _assert_public_setup_allowed(cursor, mode):
+    """Require an empty public schema in local mode; Neon DEV preserves existing public tables."""
+    if mode == "neon_dev":
+        return
+    if mode != "local":
+        raise RuntimeError("Refusing setup for unexpected database target mode")
+    cursor.execute(
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+    )
+    if cursor.fetchone()[0] != 0:
+        raise RuntimeError("Refusing setup because public schema is not empty")
+
+
+def _connect(schema=None, *, schema_pattern=r"expense_mig_[0-9a-f]{32}"):
+    # Recheck the explicit URL and opt-in guards for every connection.
+    dsn, mode = _validated_test_url()
     try:
         connection = psycopg2.connect(dsn)
     except Exception:
         raise RuntimeError(
-            "Could not connect to the explicitly configured local test database"
+            "Could not connect to the explicitly configured test database"
         ) from None
     try:
         with connection.cursor() as cursor:
@@ -74,17 +121,24 @@ def _connect(schema=None):
                 "SELECT current_database(), inet_server_port(), inet_server_addr()"
             )
             database, port, address = cursor.fetchone()
-            if database != EXPECTED_DATABASE or port != EXPECTED_PORT:
+            expected_db = EXPECTED_LOCAL_DATABASE if mode == "local" else EXPECTED_NEON_DEV_DATABASE
+            if database != expected_db or port != EXPECTED_PORT:
                 raise RuntimeError("Connected server identity did not match the approved test target")
-            if address is None or not ipaddress.ip_address(address).is_loopback:
-                raise RuntimeError("Connected server is not a loopback PostgreSQL server")
+            if mode == "local":
+                if address is None or not ipaddress.ip_address(address).is_loopback:
+                    raise RuntimeError("Connected server is not a loopback PostgreSQL server")
+            # Neon terminates TLS at its proxy, so client-to-Neon TLS is enforced via
+            # PGSSLMODE=require and the exact direct hostname allowlist rather than pg_stat_ssl.
             if schema is not None:
-                if not re.fullmatch(r"expense_mig_[0-9a-f]{32}", schema):
-                    raise RuntimeError("Refusing an unexpected migration-test schema name")
+                if schema == "public" or not re.fullmatch(schema_pattern, schema):
+                    raise RuntimeError("Refusing an unexpected test schema name")
                 cursor.execute(
                     "SET search_path TO "
                     + psycopg2.extensions.quote_ident(schema, cursor)
                 )
+                cursor.execute("SELECT current_schema()")
+                if cursor.fetchone()[0] != schema:
+                    raise RuntimeError("Failed to isolate connection search_path to test schema")
         connection.commit()
         return connection
     except Exception:
@@ -95,21 +149,20 @@ def _connect(schema=None):
 @pytest.fixture
 def migration_schema():
     schema = f"expense_mig_{uuid.uuid4().hex}"
+    _, mode = _validated_test_url()
     connection = _connect()
     try:
         with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT count(*) FROM information_schema.tables "
-                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
-            )
-            if cursor.fetchone()[0] != 0:
-                raise RuntimeError("Refusing setup because public schema is not empty")
+            _assert_public_setup_allowed(cursor, mode)
             cursor.execute(
                 "CREATE SCHEMA " + psycopg2.extensions.quote_ident(schema, cursor)
             )
             cursor.execute(
                 "SET search_path TO " + psycopg2.extensions.quote_ident(schema, cursor)
             )
+            cursor.execute("SELECT current_schema()")
+            if cursor.fetchone()[0] != schema:
+                raise RuntimeError("Refusing setup because current_schema did not switch to test schema")
             # Kept in sync with main.startup_db() base table definitions. In
             # particular, this deliberately has no FK or NOT NULL on user_id.
             cursor.execute(

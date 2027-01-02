@@ -94,6 +94,11 @@ def test_startup_creates_owned_transactions_table_and_runs_readiness_check(monke
         "validate_statement_coverage_schema",
         lambda _connection: validation_order.append("statement_coverage"),
     )
+    monkeypatch.setattr(
+        main,
+        "validate_login_rate_limits_schema",
+        lambda _connection: validation_order.append("rate_limits"),
+    )
 
     main.startup_db()
 
@@ -115,7 +120,9 @@ def test_startup_creates_owned_transactions_table_and_runs_readiness_check(monke
         "ALTER TABLE transactions" in call.args[0]
         for call in cursor.execute.call_args_list
     )
-    assert validation_order == ["ownership", "roles", "currency", "merchant_rules", "statement_coverage"]
+    assert validation_order == [
+        "ownership", "roles", "currency", "merchant_rules", "statement_coverage", "rate_limits"
+    ]
     connection.commit.assert_called_once()
     connection.close.assert_called_once()
 
@@ -258,6 +265,7 @@ def test_startup_commits_base_schema_before_ordered_readiness_checks(monkeypatch
         ("validate_account_currency_schema", "currency"),
         ("validate_merchant_rules_schema", "merchant_rules"),
         ("validate_statement_coverage_schema", "statement_coverage"),
+        ("validate_login_rate_limits_schema", "rate_limits"),
     ):
         monkeypatch.setattr(
             main, name, lambda _connection, label=label: events.append(label)
@@ -265,7 +273,9 @@ def test_startup_commits_base_schema_before_ordered_readiness_checks(monkeypatch
 
     main.startup_db()
 
-    assert events == ["base-commit", "ownership", "roles", "currency", "merchant_rules", "statement_coverage"]
+    assert events == [
+        "base-commit", "ownership", "roles", "currency", "merchant_rules", "statement_coverage", "rate_limits"
+    ]
 
 
 _CATEGORIES_SQL = ", ".join(
@@ -519,3 +529,85 @@ def test_statement_coverage_readiness_rejects_missing_unvalidated_or_conflicting
     )
     with pytest.raises(RuntimeError, match="source"):
         main.validate_statement_coverage_schema(conn)
+
+
+def _login_rate_limits_readiness_connection(
+    *,
+    table_exists=True,
+    columns=None,
+    pk_cols=None,
+    checks=None,
+    indexes=None,
+):
+    connection, cursor = MagicMock(), MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    if columns is None:
+        columns = [
+            ("bucket_key", "text", "NO", None),
+            ("bucket_type", "text", "NO", None),
+            ("failed_count", "integer", "NO", None),
+            ("window_started_at", "timestamp with time zone", "NO", None),
+            ("locked_until", "timestamp with time zone", "YES", None),
+            ("updated_at", "timestamp with time zone", "NO", "now()"),
+        ]
+    if pk_cols is None:
+        pk_cols = ["bucket_key"]
+    if checks is None:
+        checks = [
+            ("CHECK ((bucket_key ~ '^[0-9a-f]{64}$'::text))", True),
+            ("CHECK ((bucket_type = ANY (ARRAY['login_ip_email'::text, 'login_ip'::text, 'delete_account_user'::text])))", True),
+            ("CHECK ((failed_count >= 0))", True),
+            ("CHECK (((locked_until IS NULL) OR (locked_until >= window_started_at)))", True),
+        ]
+    if indexes is None:
+        indexes = [(True, "btree", ["updated_at", "locked_until"])]
+    cursor.fetchone.side_effect = [
+        (1,) if table_exists else None,
+        (pk_cols,) if pk_cols is not None else None,
+    ]
+    cursor.fetchall.side_effect = [columns, checks, indexes]
+    return connection, cursor
+
+
+def test_login_rate_limits_readiness_accepts_complete_migration_006_schema():
+    conn, cur = _login_rate_limits_readiness_connection()
+    main.validate_login_rate_limits_schema(conn)
+    assert cur.execute.call_count == 5
+
+
+def test_login_rate_limits_readiness_rejects_missing_or_incompatible_objects():
+    conn, _ = _login_rate_limits_readiness_connection(table_exists=False)
+    with pytest.raises(RuntimeError, match="migration 006"):
+        main.validate_login_rate_limits_schema(conn)
+
+    conn, _ = _login_rate_limits_readiness_connection(
+        columns=[
+            ("bucket_key", "text", "NO", None),
+            ("bucket_type", "text", "NO", None),
+            ("failed_count", "text", "NO", None),
+            ("window_started_at", "timestamp with time zone", "NO", None),
+            ("locked_until", "timestamp with time zone", "YES", None),
+            ("updated_at", "timestamp with time zone", "NO", "now()"),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="failed_count"):
+        main.validate_login_rate_limits_schema(conn)
+
+    conn, _ = _login_rate_limits_readiness_connection(pk_cols=["bucket_type"])
+    with pytest.raises(RuntimeError, match="PRIMARY KEY"):
+        main.validate_login_rate_limits_schema(conn)
+
+    conn, _ = _login_rate_limits_readiness_connection(
+        checks=[
+            ("CHECK ((bucket_key ~ '^[0-9a-f]{64}$'::text))", True),
+            ("CHECK ((bucket_type = ANY (ARRAY['login_ip_email'::text, 'login_ip'::text, 'delete_account_user'::text])))", False),
+            ("CHECK ((failed_count >= 0))", True),
+            ("CHECK (((locked_until IS NULL) OR (locked_until >= window_started_at)))", True),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="bucket_type"):
+        main.validate_login_rate_limits_schema(conn)
+
+    conn, _ = _login_rate_limits_readiness_connection(indexes=[])
+    with pytest.raises(RuntimeError, match="cleanup index"):
+        main.validate_login_rate_limits_schema(conn)

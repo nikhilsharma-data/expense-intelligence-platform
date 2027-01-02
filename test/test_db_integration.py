@@ -5,18 +5,23 @@ opt-in. Ordinary pytest runs collect and skip them without opening a connection.
 """
 
 import asyncio
-import ipaddress
+import importlib.util
 import os
 import re
 import uuid
 from datetime import date
 from io import BytesIO
-from urllib.parse import unquote, urlsplit
+from pathlib import Path
 
 import dotenv
 import psycopg2
 import pytest
 from fastapi import HTTPException, Response, UploadFile
+
+_guard_path = Path(__file__).with_name("test_transaction_ownership_migration.py")
+_guard_spec = importlib.util.spec_from_file_location("_migration_001_guard_for_db", _guard_path)
+_guard = importlib.util.module_from_spec(_guard_spec)
+_guard_spec.loader.exec_module(_guard)
 
 
 # Importing main normally imports db.py, whose module body loads .env. Prevent
@@ -44,92 +49,36 @@ pytestmark = [
     ),
 ]
 
-EXPECTED_HOST = "localhost"
-EXPECTED_PORT = 5432
-EXPECTED_DATABASE = "expense_intelligence_test"
+EXPECTED_HOST = _guard.EXPECTED_LOCAL_HOST
+EXPECTED_PORT = _guard.EXPECTED_PORT
+EXPECTED_DATABASE = _guard.EXPECTED_LOCAL_DATABASE
 FAILURE_DESCRIPTION = "integration-trigger-failure"
 
 
 def _validated_test_url():
-    """Validate explicit target and opt-in before any database connection."""
-    if os.getenv("ALLOW_TEST_DB_DESTRUCTIVE_SETUP") != "1":
-        raise RuntimeError("Set ALLOW_TEST_DB_DESTRUCTIVE_SETUP=1 to create isolated test objects")
-
-    if any(os.getenv(name) for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")):
-        raise RuntimeError(
-            "Refusing PostgreSQL connection while libpq host or service overrides are configured"
-        )
-
-    dsn = os.getenv("TEST_DATABASE_URL")
-    if not dsn:
-        raise RuntimeError("TEST_DATABASE_URL is required for PostgreSQL integration tests")
-
-    try:
-        parsed = urlsplit(dsn)
-        database = unquote(parsed.path.lstrip("/"))
-        port = parsed.port
-    except (TypeError, ValueError):
-        raise RuntimeError("TEST_DATABASE_URL is not a valid PostgreSQL URL") from None
-
-    if parsed.query or parsed.fragment:
-        raise RuntimeError("TEST_DATABASE_URL must not contain query parameters or a fragment")
-
-    if (
-        parsed.scheme not in {"postgres", "postgresql"}
-        or parsed.hostname != EXPECTED_HOST
-        or port != EXPECTED_PORT
-        or database != EXPECTED_DATABASE
-    ):
-        raise RuntimeError(
-            "Refusing database target; expected localhost:5432/expense_intelligence_test"
-        )
-    return dsn
+    """Delegate to the shared dual-mode (local / explicit Neon DEV) guard."""
+    return _guard._validated_test_url()
 
 
 def _connect(schema=None):
-    """Connect only through TEST_DATABASE_URL after rechecking both safety guards."""
-    dsn = _validated_test_url()
-    try:
-        conn = psycopg2.connect(dsn)
-    except Exception:
-        raise RuntimeError("Could not connect to the explicitly configured local test database") from None
-
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT current_database(), inet_server_port(), inet_server_addr()"
-            )
-            database, port, address = cur.fetchone()
-            if database != EXPECTED_DATABASE or port != EXPECTED_PORT:
-                raise RuntimeError("Connected server identity did not match the approved test target")
-            if address is None or not ipaddress.ip_address(address).is_loopback:
-                raise RuntimeError("Connected server is not a loopback PostgreSQL server")
-            if schema is not None:
-                if not re.fullmatch(r"expense_it_[0-9a-f]{32}", schema):
-                    raise RuntimeError("Refusing an unexpected test schema name")
-                cur.execute(f' SET search_path TO "{schema}"')
-        conn.commit()
-        return conn
-    except Exception:
-        conn.close()
-        raise
+    """Connect only through the shared guarded connector using expense_it_* schemas."""
+    return _guard._connect(schema, schema_pattern=r"expense_it_[0-9a-f]{32}")
 
 
 @pytest.fixture(scope="session")
 def test_schema():
     schema = f"expense_it_{uuid.uuid4().hex}"
+    _, mode = _validated_test_url()
     conn = _connect()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT count(*) FROM information_schema.tables "
-                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
-            )
-            if cur.fetchone()[0] != 0:
-                raise RuntimeError("Refusing setup because public schema is not empty")
+            _guard._assert_public_setup_allowed(cur, mode)
 
             cur.execute(f'CREATE SCHEMA "{schema}"')
             cur.execute(f'SET search_path TO "{schema}"')
+            cur.execute("SELECT current_schema()")
+            if cur.fetchone()[0] != schema:
+                raise RuntimeError("Refusing setup because current_schema did not switch to test schema")
             cur.execute(
                 """
                 CREATE TABLE users (
@@ -191,6 +140,37 @@ def test_schema():
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE password_reset_tokens (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    token_hash TEXT NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    used_at TIMESTAMPTZ NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE login_rate_limits (
+                    bucket_key TEXT PRIMARY KEY
+                        CHECK (bucket_key ~ '^[0-9a-f]{64}$'),
+                    bucket_type TEXT NOT NULL
+                        CHECK (bucket_type IN ('login_ip_email', 'login_ip', 'delete_account_user')),
+                    failed_count INTEGER NOT NULL CHECK (failed_count >= 0),
+                    window_started_at TIMESTAMPTZ NOT NULL,
+                    locked_until TIMESTAMPTZ NULL
+                        CHECK (locked_until IS NULL OR locked_until >= window_started_at),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX idx_login_rate_limits_cleanup "
+                "ON login_rate_limits (updated_at, locked_until)"
+            )
             cur.execute("CREATE INDEX transactions_user_id_test_idx ON transactions(user_id)")
         conn.commit()
     except Exception:
@@ -210,6 +190,8 @@ def test_schema():
 
                 # RESTRICT is PostgreSQL's default: any unexpected contents or
                 # dependencies outside this schema abort the transaction.
+                cur.execute(f'DROP TABLE IF EXISTS "{schema}".login_rate_limits')
+                cur.execute(f'DROP TABLE IF EXISTS "{schema}".password_reset_tokens')
                 cur.execute(f'DROP TABLE IF EXISTS "{schema}".user_statement_coverage')
                 cur.execute(f'DROP TABLE IF EXISTS "{schema}".user_merchant_rules')
                 cur.execute(f'DROP TABLE IF EXISTS "{schema}".transactions')
@@ -412,6 +394,19 @@ def _install_user_delete_failure(schema):
 def test_account_deletion_failure_preserves_user_and_transactions(test_schema, seeded_users):
     schema = test_schema
     user_id, _other_id, suffix = seeded_users
+    wrong_conn = _connect(schema)
+    try:
+        with pytest.raises(HTTPException) as wrong_err:
+            main.delete_account(
+                confirmation=main.DeleteAccountRequest(password="wrong-secret"),
+                user_id=user_id,
+                db=(wrong_conn, wrong_conn.cursor()),
+            )
+        assert wrong_err.value.status_code == 403
+        assert wrong_err.value.detail == "Password confirmation failed"
+    finally:
+        wrong_conn.close()
+
     function, trigger = _install_user_delete_failure(schema)
     handler_conn = None
     try:
@@ -433,6 +428,12 @@ def test_account_deletion_failure_preserves_user_and_transactions(test_schema, s
                     (user_id,),
                 )
                 assert [row[0] for row in cur.fetchall()] == [f"old-{suffix}-one", f"old-{suffix}-two"]
+                delete_key = main._rate_limit_bucket_key("delete_account_user", str(user_id))
+                cur.execute(
+                    "SELECT failed_count FROM login_rate_limits WHERE bucket_key = %s",
+                    (delete_key,),
+                )
+                assert cur.fetchone()[0] == 1
         finally:
             observer.close()
     finally:
@@ -441,6 +442,70 @@ def test_account_deletion_failure_preserves_user_and_transactions(test_schema, s
                 handler_conn.close()
         finally:
             _remove_trigger_objects(schema, function, trigger, "users")
+
+
+def test_account_deletion_cascades_user_owned_rows_and_clears_rate_limit(test_schema, seeded_users):
+    schema = test_schema
+    user_id, other_id, suffix = seeded_users
+    delete_key = main._rate_limit_bucket_key("delete_account_user", str(user_id))
+    other_key = main._rate_limit_bucket_key("delete_account_user", str(other_id))
+    seed_conn = _connect(schema)
+    try:
+        with seed_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO user_statement_coverage (user_id, period_start, period_end, source) "
+                "VALUES (%s, '2026-01-01', '2026-01-31', 'user_confirmed'), "
+                "       (%s, '2026-01-01', '2026-01-31', 'user_confirmed')",
+                (user_id, other_id),
+            )
+            cur.execute(
+                "INSERT INTO user_merchant_rules (user_id, normalized_merchant, display_merchant, category) "
+                "VALUES (%s, %s, 'Alpha Cafe', 'Food'), (%s, %s, 'Beta Cafe', 'Food')",
+                (user_id, f"alpha-{suffix}", other_id, f"beta-{suffix}"),
+            )
+            cur.execute(
+                "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) "
+                "VALUES (%s, %s, NOW() + INTERVAL '15 minutes'), (%s, %s, NOW() + INTERVAL '15 minutes')",
+                (user_id, f"hash-u1-{suffix}", other_id, f"hash-u2-{suffix}"),
+            )
+            cur.execute(
+                "INSERT INTO login_rate_limits (bucket_key, bucket_type, failed_count, window_started_at) "
+                "VALUES (%s, 'delete_account_user', 2, NOW()), (%s, 'delete_account_user', 1, NOW())",
+                (delete_key, other_key),
+            )
+        seed_conn.commit()
+    finally:
+        seed_conn.close()
+
+    handler_conn = _connect(schema)
+    try:
+        result = main.delete_account(
+            confirmation=main.DeleteAccountRequest(password="integration-current-password"),
+            user_id=user_id,
+            db=(handler_conn, handler_conn.cursor()),
+        )
+        assert result == {"message": "Account deleted successfully"}
+    finally:
+        handler_conn.close()
+
+    observer = _connect(schema)
+    try:
+        with observer.cursor() as cur:
+            for table in ("transactions", "user_statement_coverage", "user_merchant_rules", "password_reset_tokens"):
+                cur.execute(f"SELECT count(*) FROM {table} WHERE user_id = %s", (user_id,))
+                assert cur.fetchone()[0] == 0
+                cur.execute(f"SELECT count(*) FROM {table} WHERE user_id = %s", (other_id,))
+                assert cur.fetchone()[0] == 1
+            cur.execute("SELECT count(*) FROM login_rate_limits WHERE bucket_key = %s", (delete_key,))
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT count(*) FROM login_rate_limits WHERE bucket_key = %s", (other_key,))
+            assert cur.fetchone()[0] == 1
+            cur.execute("SELECT count(*) FROM users WHERE id = %s", (user_id,))
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT count(*) FROM users WHERE id = %s", (other_id,))
+            assert cur.fetchone()[0] == 1
+    finally:
+        observer.close()
 
 
 def test_fixture_schema_has_cascade_foreign_key_and_enforces_it(test_schema, seeded_users):

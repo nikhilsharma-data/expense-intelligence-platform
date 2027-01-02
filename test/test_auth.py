@@ -43,19 +43,37 @@ def test_auth_requires_bearer_credentials():
 
 
 def test_login_failure_does_not_reveal_account_existence(monkeypatch):
+    dummy_calls = []
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", lambda *_args, **_kwargs: None)
+
+    def fake_verify(password, hashed):
+        dummy_calls.append((password, hashed))
+        return False
+
+    monkeypatch.setattr(main, "verify_password", fake_verify)
+
     unknown_cursor = MagicMock()
     unknown_cursor.fetchone.return_value = None
     with pytest.raises(HTTPException) as unknown_error:
         main.login(main.LoginRequest(email="person@example.com", password="password"), (MagicMock(), unknown_cursor))
 
+    inactive_cursor = MagicMock()
+    inactive_cursor.fetchone.return_value = (8, "Inactive", "inactive-hash", False, 0)
+    with pytest.raises(HTTPException) as inactive_error:
+        main.login(main.LoginRequest(email="inactive@example.com", password="password"), (MagicMock(), inactive_cursor))
+
     existing_cursor = MagicMock()
     existing_cursor.fetchone.return_value = (7, "Person", "stored-hash", True, 0)
-    monkeypatch.setattr(main, "verify_password", lambda _password, _hashed: False)
     with pytest.raises(HTTPException) as wrong_password_error:
         main.login(main.LoginRequest(email="person@example.com", password="wrong-password"), (MagicMock(), existing_cursor))
 
-    assert unknown_error.value.status_code == wrong_password_error.value.status_code == 401
-    assert unknown_error.value.detail == wrong_password_error.value.detail == "Invalid email or password"
+    assert unknown_error.value.status_code == inactive_error.value.status_code == wrong_password_error.value.status_code == 401
+    assert unknown_error.value.detail == inactive_error.value.detail == wrong_password_error.value.detail == "Invalid email or password"
+    # Dummy bcrypt check exercised for both unknown and inactive users.
+    assert dummy_calls[0][1] == main._DUMMY_PASSWORD_HASH
+    assert dummy_calls[1][1] == main._DUMMY_PASSWORD_HASH
+    assert dummy_calls[2][1] == "stored-hash"
 
 
 def test_auth_rejects_invalid_and_expired_tokens(monkeypatch):
@@ -269,3 +287,279 @@ def test_logout_database_failure_rolls_back_and_returns_safe_error():
     assert "private database detail" not in error.value.detail
     conn.rollback.assert_called_once()
     conn.commit.assert_not_called()
+
+
+class _FakeRateLimitStore:
+    """In-memory simulation matching login_rate_limits SQL semantics for unit tests."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def check(self, _conn, bucket_keys, now, detail, _unavailable):
+        active = [
+            self.rows[k]["locked_until"]
+            for k in bucket_keys
+            if k in self.rows and self.rows[k]["locked_until"] and self.rows[k]["locked_until"] > now
+        ]
+        if active:
+            main._raise_rate_limited(max(active), now, detail)
+
+    def record(self, _conn, buckets, now, lock_detail, _unavailable):
+        locks = []
+        for key, btype, max_failures in buckets:
+            row = self.rows.get(key)
+            if row is None or (row["window_started_at"] + timedelta(seconds=main.RATE_LIMIT_WINDOW_SECONDS) <= now and not (row["locked_until"] and row["locked_until"] > now)):
+                row = {"bucket_type": btype, "failed_count": 1, "window_started_at": now, "locked_until": None}
+            elif row["locked_until"] and row["locked_until"] > now:
+                pass
+            else:
+                row["failed_count"] += 1
+            if row["failed_count"] >= max_failures and not (row["locked_until"] and row["locked_until"] > now):
+                row["locked_until"] = now + timedelta(seconds=main.RATE_LIMIT_WINDOW_SECONDS)
+            self.rows[key] = row
+            if row["locked_until"] and row["locked_until"] > now:
+                locks.append(row["locked_until"])
+        if locks:
+            main._raise_rate_limited(max(locks), now, lock_detail)
+
+    def clear(self, _conn, bucket_key, _unavailable, *, commit=True):
+        self.rows.pop(bucket_key, None)
+
+
+def _fake_request(client_host, forwarded_for=None):
+    headers = {"x-forwarded-for": forwarded_for} if forwarded_for else {}
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/login",
+            "client": (client_host, 12345),
+            "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
+        }
+    )
+
+
+def test_rate_limit_bucket_keys_are_hmac_sha256_digests_without_pii():
+    email = "victim@example.com"
+    ip = "203.0.113.10"
+    key1 = main._rate_limit_bucket_key("login_ip_email", f"{ip}\x00{email}")
+    key2 = main._rate_limit_bucket_key("login_ip", ip)
+    assert len(key1) == 64 and key1 == key1.lower()
+    assert len(key2) == 64 and key2 != key1
+    assert email not in key1 and ip not in key1 and ip not in key2
+    assert all(ch in "0123456789abcdef" for ch in key1)
+    assert key1 != __import__("hashlib").sha256(f"{ip}\x00{email}".encode()).hexdigest()
+
+
+def test_login_rate_limit_locks_after_threshold_and_ignores_spoofed_xff(monkeypatch):
+    store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "_check_rate_limits", store.check)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
+    monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
+    verify_calls = []
+    monkeypatch.setattr(main, "verify_password", lambda pw, _h: (verify_calls.append(pw) or pw == "good-pw"))
+
+    cur = MagicMock()
+    cur.fetchone.return_value = (11, "Victim", "stored-hash", True, 0)
+    conn = MagicMock()
+
+    # Rotate spoofed X-Forwarded-For headers from the SAME peer IP -> still locked at 10!
+    for i in range(9):
+        req = _fake_request("198.51.100.5", forwarded_for=f"10.0.0.{i}")
+        with pytest.raises(HTTPException) as err:
+            main.login(main.LoginRequest(email="victim@example.com", password="bad-pw"), (conn, cur), req)
+        assert err.value.status_code == 401
+
+    req_10 = _fake_request("198.51.100.5", forwarded_for="10.0.0.99")
+    with pytest.raises(HTTPException) as lock_err:
+        main.login(main.LoginRequest(email="victim@example.com", password="bad-pw"), (conn, cur), req_10)
+    assert lock_err.value.status_code == 429
+    assert int(lock_err.value.headers["Retry-After"]) >= 1
+
+    # 11th request while locked must return 429 BEFORE calling verify_password.
+    before_calls = len(verify_calls)
+    with pytest.raises(HTTPException) as blocked_err:
+        main.login(main.LoginRequest(email="victim@example.com", password="good-pw"), (conn, cur), req_10)
+    assert blocked_err.value.status_code == 429
+    assert len(verify_calls) == before_calls
+
+    # Victim logging in from a DIFFERENT IP is NOT locked out!
+    legit_req = _fake_request("203.0.113.42")
+    ok = main.login(main.LoginRequest(email="victim@example.com", password="good-pw"), (conn, cur), legit_req)
+    assert ok["status"] == "success"
+
+    # Stored keys contain only 64-char hex digests, never raw email or IP.
+    assert all(len(k) == 64 and "victim" not in k and "198.51" not in k for k in store.rows)
+
+
+def test_login_rate_limit_ip_ceiling_and_selective_clear(monkeypatch):
+    store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "_check_rate_limits", store.check)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
+    monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
+    monkeypatch.setattr(main, "verify_password", lambda pw, _h: pw == "good-pw")
+
+    cur = MagicMock()
+    cur.fetchone.return_value = (11, "User", "stored-hash", True, 0)
+    conn = MagicMock()
+    req = _fake_request("198.51.100.77")
+
+    # Fail 5 times on account A, then succeed on account B -> account A's failures stay!
+    for _ in range(5):
+        with pytest.raises(HTTPException) as err:
+            main.login(main.LoginRequest(email="a@example.com", password="wrong"), (conn, cur), req)
+        assert err.value.status_code == 401
+    main.login(main.LoginRequest(email="b@example.com", password="good-pw"), (conn, cur), req)
+    key_a = main._rate_limit_bucket_key("login_ip_email", "198.51.100.77\x00a@example.com")
+    assert store.rows[key_a]["failed_count"] == 5
+
+    # Spray distinct emails from same IP until hitting the 30-attempt IP ceiling.
+    hit_ip_lock = False
+    for idx in range(30):
+        try:
+            main.login(main.LoginRequest(email=f"spray{idx}@example.com", password="wrong"), (conn, cur), req)
+        except HTTPException as err:
+            if err.status_code == 429:
+                hit_ip_lock = True
+                assert int(err.headers["Retry-After"]) >= 1
+                break
+            assert err.status_code == 401
+    assert hit_ip_lock
+
+
+def test_login_rate_limit_window_expiry_allows_success(monkeypatch):
+    store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "_check_rate_limits", store.check)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
+    monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
+    monkeypatch.setattr(main, "verify_password", lambda pw, _h: pw == "good-pw")
+
+    cur = MagicMock()
+    cur.fetchone.return_value = (11, "User", "stored-hash", True, 0)
+    conn = MagicMock()
+    req = _fake_request("203.0.113.55")
+    key = main._rate_limit_bucket_key("login_ip_email", "203.0.113.55\x00user@example.com")
+    past = datetime.now(timezone.utc) - timedelta(minutes=20)
+    store.rows[key] = {"bucket_type": "login_ip_email", "failed_count": 10, "window_started_at": past, "locked_until": past + timedelta(minutes=15)}
+
+    ok = main.login(main.LoginRequest(email="user@example.com", password="good-pw"), (conn, cur), req)
+    assert ok["status"] == "success"
+    assert key not in store.rows
+
+
+def test_login_rate_limit_storage_failure_fails_closed(monkeypatch):
+    called = []
+    monkeypatch.setattr(main, "verify_password", lambda *_a: called.append(True))
+    cur = MagicMock()
+    cur.fetchone.return_value = (11, "User", "stored-hash", True, 0)
+    broken_conn = MagicMock()
+    broken_cur = MagicMock()
+    broken_cur.execute.side_effect = RuntimeError("rate limit db down")
+    broken_conn.cursor.return_value.__enter__.return_value = broken_cur
+    req = _fake_request("203.0.113.55")
+
+    with pytest.raises(HTTPException) as err:
+        main.login(main.LoginRequest(email="user@example.com", password="good-pw"), (broken_conn, cur), req)
+    assert err.value.status_code == 503
+    assert called == []
+
+
+def test_login_http_injects_request_for_rate_limiting(monkeypatch):
+    monkeypatch.setattr(main.app.router, "on_startup", [])
+    seen = {}
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.fetchone.return_value = (11, "User", "stored-hash", True, 0)
+    conn.cursor.return_value = cur
+    monkeypatch.setattr(main, "get_db_connection", lambda: conn)
+    monkeypatch.setattr(main, "verify_password", lambda pw, _h: pw == "good-pw")
+
+    def fake_check(_conn, bucket_keys, *_args, **_kwargs):
+        seen["bucket_keys"] = list(bucket_keys)
+
+    def fake_clear(_conn, bucket_key, *_args, **_kwargs):
+        seen["cleared_key"] = bucket_key
+
+    monkeypatch.setattr(main, "_check_rate_limits", fake_check)
+    monkeypatch.setattr(main, "_clear_rate_limit_bucket", fake_clear)
+
+    response = TestClient(main.app).post(
+        "/login",
+        json={"email": "user@example.com", "password": "good-pw"},
+        headers={"X-Forwarded-For": "10.0.0.99"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+    expected_ip = "testclient"
+    expected_ip_email = main._rate_limit_bucket_key("login_ip_email", f"{expected_ip}\x00user@example.com")
+    expected_ip_only = main._rate_limit_bucket_key("login_ip", expected_ip)
+    assert seen["bucket_keys"] == [expected_ip_email, expected_ip_only]
+    assert seen["cleared_key"] == expected_ip_email
+    spoofed_key = main._rate_limit_bucket_key("login_ip_email", "10.0.0.99\x00user@example.com")
+    assert spoofed_key not in seen["bucket_keys"]
+
+
+def test_delete_account_rate_limit_locks_after_repeated_wrong_passwords(monkeypatch):
+    store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "_check_rate_limits", store.check)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
+    monkeypatch.setattr(main, "verify_password", lambda _pw, _h: False)
+
+    cur = MagicMock()
+    cur.fetchone.return_value = ("stored-hash",)
+    conn = MagicMock()
+
+    for _ in range(9):
+        with pytest.raises(HTTPException) as err:
+            main.delete_account(main.DeleteAccountRequest(password="wrong"), user_id=99, db=(conn, cur))
+        assert err.value.status_code == 403
+    with pytest.raises(HTTPException) as lock_err:
+        main.delete_account(main.DeleteAccountRequest(password="wrong"), user_id=99, db=(conn, cur))
+    assert lock_err.value.status_code == 429
+    assert int(lock_err.value.headers["Retry-After"]) >= 1
+
+
+def test_signup_and_login_do_not_log_raw_email_addresses(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="expense_api")
+    email = "private-person@example.com"
+
+    signup_conn, signup_cur = MagicMock(), MagicMock()
+    signup_cur.fetchone.return_value = (42,)
+    monkeypatch.setattr(main, "hash_password", lambda _pw: "hashed-pw")
+    main.signup(main.SignupRequest(name="Private User", email=email, password="long-password"), (signup_conn, signup_cur))
+
+    login_conn, login_cur = MagicMock(), MagicMock()
+    login_cur.fetchone.return_value = (42, "Private User", "hashed-pw", True, 0)
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "_clear_rate_limit_bucket", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "verify_password", lambda _pw, _h: True)
+    main.login(main.LoginRequest(email=email, password="long-password"), (login_conn, login_cur), _fake_request("203.0.113.1"))
+
+    assert email not in caplog.text
+    assert "user_id=42" in caplog.text
+
+
+def test_rate_limit_cleanup_failure_does_not_rollback_or_return_503(caplog):
+    conn = MagicMock()
+    upsert_cur = MagicMock()
+    upsert_cur.fetchone.return_value = (1, None)
+    cleanup_cur = MagicMock()
+    cleanup_cur.execute.side_effect = RuntimeError("cleanup contention")
+    conn.cursor.return_value.__enter__.side_effect = [upsert_cur, cleanup_cur]
+    now = datetime.now(timezone.utc)
+
+    main._record_rate_limit_failure(
+        conn,
+        [(main._rate_limit_bucket_key("login_ip", "203.0.113.99"), "login_ip", 30)],
+        now,
+        "Locked",
+        "Unavailable",
+    )
+
+    assert "SKIP LOCKED" in cleanup_cur.execute.call_args.args[0]
+    assert conn.commit.call_count == 1
+    conn.rollback.assert_called_once()
+    assert "cleanup skipped" in caplog.text

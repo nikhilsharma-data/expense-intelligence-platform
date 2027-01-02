@@ -48,17 +48,16 @@ def _connect(schema=None):
 def legacy_schema():
     """Create only a random schema with synthetic legacy tables and data space."""
     schema = f"expense_mig_{uuid.uuid4().hex}"
+    _, mode = _guard._validated_test_url()
     connection = _connect()
     try:
         with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT count(*) FROM information_schema.tables "
-                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
-            )
-            if cursor.fetchone()[0] != 0:
-                raise RuntimeError("Refusing setup because public schema is not empty")
+            _guard._assert_public_setup_allowed(cursor, mode)
             cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
             cursor.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            cursor.execute("SELECT current_schema()")
+            if cursor.fetchone()[0] != schema:
+                raise RuntimeError("Refusing setup because current_schema did not switch to test schema")
             cursor.execute(
                 """CREATE TABLE users (
                        id SERIAL PRIMARY KEY,

@@ -1,10 +1,11 @@
 import hashlib
+import hmac
 from html import escape
 import json
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from math import isfinite
+from math import ceil, isfinite
 import os
 import re
 import secrets
@@ -75,6 +76,23 @@ PASSWORD_RESET_URL = os.getenv("PASSWORD_RESET_URL")
 if not JWT_SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY environment variable is required")
 
+# Rate-limiting configuration (durable PostgreSQL storage, HMAC-SHA256 bucket keys).
+RATE_LIMIT_WINDOW_SECONDS = 15 * 60
+RATE_LIMIT_LOGIN_IP_EMAIL_MAX_FAILURES = 10
+RATE_LIMIT_LOGIN_IP_MAX_FAILURES = 30
+RATE_LIMIT_DELETE_ACCOUNT_MAX_FAILURES = 10
+RATE_LIMIT_CLEANUP_BATCH_SIZE = 100
+RATE_LIMIT_RETENTION_SECONDS = 24 * 60 * 60
+_RATE_LIMIT_HMAC_KEY = hmac.new(
+    JWT_SECRET_KEY.encode("utf-8"),
+    b"expense-intelligence:rate-limit-key:v1",
+    hashlib.sha256,
+).digest()
+_DUMMY_PASSWORD_HASH = bcrypt.hashpw(
+    secrets.token_bytes(32),
+    bcrypt.gensalt(),
+).decode("utf-8")
+
 bearer_scheme = HTTPBearer(auto_error=False)
 
 logging.basicConfig(
@@ -114,7 +132,7 @@ class LoginRequest(BaseModel):
 class DeleteAccountRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
-    password: str
+    password: str = Field(..., min_length=1)
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -937,6 +955,211 @@ def validate_statement_coverage_schema(conn):
         )
 
 
+def validate_login_rate_limits_schema(conn):
+    """Require migration 006 login_rate_limits table, constraints, and cleanup index."""
+    supported_bucket_types = {"login_ip_email", "login_ip", "delete_account_user"}
+
+    def balanced_parens(text):
+        depth = 0
+        for ch in text:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+        return depth == 0
+
+    def compact_outside_quotes(text, column_names):
+        parts = re.split(r"('[^']*')", str(text or "").strip())
+        compacted = []
+        for index, part in enumerate(parts):
+            if index % 2 == 1:
+                compacted.append(part)
+            else:
+                cleaned = re.sub(r"::text\b", "", part, flags=re.IGNORECASE)
+                cleaned = re.sub(r"[\s()]", "", cleaned)
+                for name in column_names:
+                    cleaned = cleaned.replace(f'"{name}"', name)
+                compacted.append(cleaned.lower())
+        return "".join(compacted)
+
+    def equivalent_hex_check(definition):
+        if not balanced_parens(definition):
+            return False
+        return (
+            re.findall(r"'[^']*'", str(definition)) == ["'^[0-9a-f]{64}$'"]
+            and compact_outside_quotes(definition, ("bucket_key",))
+            == "checkbucket_key~'^[0-9a-f]{64}$'"
+        )
+
+    def equivalent_bucket_type_check(definition):
+        if not balanced_parens(definition):
+            return False
+        expected = {f"'{value}'" for value in supported_bucket_types}
+        literals = re.findall(r"'[^']*'", str(definition))
+        if len(literals) != len(expected) or set(literals) != expected:
+            return False
+        skeleton = re.sub(
+            r"'[^']*'", "'__L__'", compact_outside_quotes(definition, ("bucket_type",))
+        )
+        joined = ",".join(["'__L__'"] * len(expected))
+        or_terms = "or".join(["bucket_type='__L__'"] * len(expected))
+        return skeleton in {
+            f"checkbucket_type=anyarray[{joined}]",
+            f"checkbucket_typein{joined}",
+            f"check{or_terms}",
+        }
+
+    def equivalent_failed_count_check(definition):
+        if not balanced_parens(definition) or re.findall(r"'[^']*'", str(definition)):
+            return False
+        return compact_outside_quotes(definition, ("failed_count",)) in {
+            "checkfailed_count>=0",
+            "check0<=failed_count",
+        }
+
+    def equivalent_lock_order_check(definition):
+        if not balanced_parens(definition) or re.findall(r"'[^']*'", str(definition)):
+            return False
+        return compact_outside_quotes(
+            definition, ("locked_until", "window_started_at")
+        ) in {
+            "checklocked_untilisnullorlocked_until>=window_started_at",
+            "checklocked_until>=window_started_atorlocked_untilisnull",
+            "checklocked_untilisnullorwindow_started_at<=locked_until",
+            "checkwindow_started_at<=locked_untilorlocked_untilisnull",
+        }
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1
+            FROM pg_class AS relation
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = current_schema()
+              AND relation.relname = 'login_rate_limits'
+              AND relation.relkind = 'r'
+            """
+        )
+        if cur.fetchone() is None:
+            raise RuntimeError(
+                "Database schema is missing login_rate_limits. Apply migration 006 before startup."
+            )
+
+        expected_columns = {
+            "bucket_key": ("text", "NO"),
+            "bucket_type": ("text", "NO"),
+            "failed_count": ("integer", "NO"),
+            "window_started_at": ("timestamp with time zone", "NO"),
+            "locked_until": ("timestamp with time zone", "YES"),
+            "updated_at": ("timestamp with time zone", "NO"),
+        }
+        cur.execute(
+            """
+            SELECT column_name, data_type, is_nullable, column_default
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'login_rate_limits'
+            """
+        )
+        columns = {row[0]: (row[1], row[2], row[3]) for row in cur.fetchall()}
+        for col_name, spec in expected_columns.items():
+            if col_name not in columns or columns[col_name][:2] != spec:
+                raise RuntimeError(
+                    f"Database schema has an incompatible login_rate_limits.{col_name} column. "
+                    "Apply migration 006 before startup."
+                )
+        updated_default = re.sub(r"\s+", "", str(columns["updated_at"][2] or "").lower())
+        if updated_default not in {"now()", "current_timestamp"}:
+            raise RuntimeError(
+                "Database schema requires login_rate_limits.updated_at to default to NOW(). "
+                "Apply migration 006 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT array_agg(attribute.attname::text ORDER BY key.ordinality)
+            FROM pg_constraint AS c
+            JOIN pg_class AS relation ON relation.oid = c.conrelid
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS key(attnum, ordinality) ON TRUE
+            JOIN pg_attribute AS attribute
+              ON attribute.attrelid = relation.oid
+             AND attribute.attnum = key.attnum
+            WHERE c.contype = 'p'
+              AND namespace.nspname = current_schema()
+              AND relation.relname = 'login_rate_limits'
+            GROUP BY c.oid
+            """
+        )
+        pk_row = cur.fetchone()
+        if not pk_row or pk_row[0] != ["bucket_key"]:
+            raise RuntimeError(
+                "Database schema requires PRIMARY KEY (bucket_key) on login_rate_limits. "
+                "Apply migration 006 before startup."
+            )
+
+        cur.execute(
+            """
+            SELECT pg_get_constraintdef(c.oid), c.convalidated
+            FROM pg_constraint AS c
+            JOIN pg_class AS relation ON relation.oid = c.conrelid
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE c.contype = 'c'
+              AND namespace.nspname = current_schema()
+              AND relation.relname = 'login_rate_limits'
+            """
+        )
+        checks = cur.fetchall()
+        required_checks = (
+            ("bucket_key", equivalent_hex_check, "bucket_key format"),
+            ("bucket_type", equivalent_bucket_type_check, "bucket_type"),
+            ("failed_count", equivalent_failed_count_check, "failed_count"),
+            ("locked_until", equivalent_lock_order_check, "locked_until order"),
+        )
+        for marker, eq_fn, label in required_checks:
+            matching = [row for row in checks if marker in str(row[0]).lower()]
+            if any(not eq_fn(row[0]) for row in matching):
+                raise RuntimeError(
+                    f"Database schema has a conflicting login_rate_limits {label} constraint."
+                )
+            if not matching or not any(eq_fn(row[0]) and row[1] for row in matching):
+                raise RuntimeError(
+                    f"Database schema is missing a validated login_rate_limits {label} constraint. "
+                    "Apply migration 006 before startup."
+                )
+
+        cur.execute(
+            """
+            SELECT idx.indisvalid,
+                   am.amname,
+                   array_agg(att.attname::text ORDER BY key.ordinality)
+            FROM pg_index AS idx
+            JOIN pg_class AS tbl ON tbl.oid = idx.indrelid
+            JOIN pg_namespace AS ns ON ns.oid = tbl.relnamespace
+            JOIN pg_class AS icls ON icls.oid = idx.indexrelid
+            JOIN pg_am AS am ON am.oid = icls.relam
+            JOIN LATERAL unnest(idx.indkey) WITH ORDINALITY AS key(attnum, ordinality) ON TRUE
+            JOIN pg_attribute AS att
+              ON att.attrelid = tbl.oid
+             AND att.attnum = key.attnum
+            WHERE ns.nspname = current_schema()
+              AND tbl.relname = 'login_rate_limits'
+            GROUP BY idx.indexrelid, idx.indisvalid, am.amname
+            """
+        )
+        indexes = cur.fetchall()
+        if not any(
+            is_valid and amname == "btree" and cols == ["updated_at", "locked_until"]
+            for is_valid, amname, cols in indexes
+        ):
+            raise RuntimeError(
+                "Database schema is missing the validated login_rate_limits cleanup index "
+                "on (updated_at, locked_until). Apply migration 006 before startup."
+            )
+
+
 # -------------------------------
 # Startup Event
 # -------------------------------
@@ -1013,6 +1236,7 @@ def startup_db():
         validate_account_currency_schema(conn)
         validate_merchant_rules_schema(conn)
         validate_statement_coverage_schema(conn)
+        validate_login_rate_limits_schema(conn)
     except Exception:
         conn.rollback()
         raise
@@ -1751,6 +1975,189 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         plain_password.encode("utf-8"),
         hashed_password.encode("utf-8"),
     )
+
+
+def _get_client_ip(request: Optional[Request]) -> str:
+    """Use the ASGI connection peer address; never trust arbitrary X-Forwarded-For headers."""
+    client = getattr(request, "client", None) if request is not None else None
+    host = getattr(client, "host", None)
+    if isinstance(host, str) and host.strip():
+        return host.strip().lower()
+    return "unknown"
+
+
+def _rate_limit_bucket_key(bucket_type: str, identifier: str) -> str:
+    """Derive a domain-separated HMAC-SHA256 digest without storing raw PII."""
+    message = f"{bucket_type}:{identifier}".encode("utf-8")
+    return hmac.new(_RATE_LIMIT_HMAC_KEY, message, hashlib.sha256).hexdigest()
+
+
+def _retry_after_seconds(locked_until: datetime, now: datetime) -> int:
+    delta = (locked_until - now).total_seconds()
+    return max(1, int(ceil(delta)))
+
+
+def _raise_rate_limited(locked_until: datetime, now: datetime, detail: str):
+    retry_after = _retry_after_seconds(locked_until, now)
+    raise HTTPException(
+        status_code=429,
+        detail=detail,
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _check_rate_limits(conn, bucket_keys: list[str], now: datetime, detail: str, unavailable_detail: str):
+    try:
+        with conn.cursor() as rl_cur:
+            rl_cur.execute(
+                """
+                SELECT locked_until
+                FROM login_rate_limits
+                WHERE bucket_key = ANY(%s)
+                  AND locked_until IS NOT NULL
+                  AND locked_until > %s
+                """,
+                (bucket_keys, now),
+            )
+            active_locks = [row[0] for row in rl_cur.fetchall() if row and row[0] is not None]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Rate-limit check failed")
+        raise HTTPException(status_code=503, detail=unavailable_detail)
+    if active_locks:
+        _raise_rate_limited(max(active_locks), now, detail)
+
+
+def _cleanup_expired_rate_limits(conn, now: datetime):
+    """Best-effort bounded cleanup using SKIP LOCKED so contention never rolls back counters."""
+    cleanup_cutoff = now - timedelta(seconds=RATE_LIMIT_RETENTION_SECONDS)
+    try:
+        with conn.cursor() as cleanup_cur:
+            cleanup_cur.execute(
+                """
+                DELETE FROM login_rate_limits
+                WHERE bucket_key IN (
+                    SELECT bucket_key
+                    FROM login_rate_limits
+                    WHERE updated_at < %s
+                      AND (locked_until IS NULL OR locked_until <= %s)
+                    ORDER BY updated_at ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
+                (cleanup_cutoff, now, RATE_LIMIT_CLEANUP_BATCH_SIZE),
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.warning("Best-effort expired rate-limit cleanup skipped due to contention or error")
+
+
+def _record_rate_limit_failure(
+    conn,
+    buckets: list[tuple[str, str, int]],
+    now: datetime,
+    lock_detail: str,
+    unavailable_detail: str,
+):
+    """Atomically increment failure buckets, commit fail-closed, then prune expired rows best-effort."""
+    lock_until_candidate = now + timedelta(seconds=RATE_LIMIT_WINDOW_SECONDS)
+    triggered_locks = []
+    try:
+        with conn.cursor() as rl_cur:
+            for bucket_key, bucket_type, max_failures in buckets:
+                rl_cur.execute(
+                    """
+                    INSERT INTO login_rate_limits (
+                        bucket_key, bucket_type, failed_count, window_started_at, locked_until, updated_at
+                    )
+                    VALUES (%s, %s, 1, %s, NULL, %s)
+                    ON CONFLICT (bucket_key) DO UPDATE SET
+                        failed_count = CASE
+                            WHEN login_rate_limits.locked_until IS NOT NULL
+                                 AND login_rate_limits.locked_until > %s
+                                THEN login_rate_limits.failed_count
+                            WHEN login_rate_limits.window_started_at + (%s * INTERVAL '1 second') <= %s
+                                THEN 1
+                            ELSE login_rate_limits.failed_count + 1
+                        END,
+                        window_started_at = CASE
+                            WHEN login_rate_limits.locked_until IS NOT NULL
+                                 AND login_rate_limits.locked_until > %s
+                                THEN login_rate_limits.window_started_at
+                            WHEN login_rate_limits.window_started_at + (%s * INTERVAL '1 second') <= %s
+                                THEN %s
+                            ELSE login_rate_limits.window_started_at
+                        END,
+                        locked_until = CASE
+                            WHEN login_rate_limits.locked_until IS NOT NULL
+                                 AND login_rate_limits.locked_until > %s
+                                THEN login_rate_limits.locked_until
+                            WHEN (
+                                CASE
+                                    WHEN login_rate_limits.window_started_at + (%s * INTERVAL '1 second') <= %s
+                                        THEN 1
+                                    ELSE login_rate_limits.failed_count + 1
+                                END
+                            ) >= %s
+                                THEN %s
+                            ELSE NULL
+                        END,
+                        updated_at = %s
+                    RETURNING failed_count, locked_until
+                    """,
+                    (
+                        bucket_key, bucket_type, now, now,
+                        now,
+                        RATE_LIMIT_WINDOW_SECONDS, now,
+                        now,
+                        RATE_LIMIT_WINDOW_SECONDS, now, now,
+                        now,
+                        RATE_LIMIT_WINDOW_SECONDS, now,
+                        max_failures, lock_until_candidate,
+                        now,
+                    ),
+                )
+                row = rl_cur.fetchone()
+                if row and row[1] is not None and row[1] > now:
+                    triggered_locks.append(row[1])
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.exception("Rate-limit failure update failed")
+        raise HTTPException(status_code=503, detail=unavailable_detail)
+    # Run cleanup only after the failure increment is durably committed.
+    _cleanup_expired_rate_limits(conn, now)
+    if triggered_locks:
+        _raise_rate_limited(max(triggered_locks), now, lock_detail)
+
+
+def _clear_rate_limit_bucket(conn, bucket_key: str, unavailable_detail: str, *, commit: bool = True):
+    try:
+        with conn.cursor() as rl_cur:
+            rl_cur.execute(
+                "DELETE FROM login_rate_limits WHERE bucket_key = %s",
+                (bucket_key,),
+            )
+        if commit:
+            conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.exception("Rate-limit reset failed")
+        raise HTTPException(status_code=503, detail=unavailable_detail)
     
 def generate_password_reset_token() -> tuple[str, str]:
     raw_token = secrets.token_urlsafe(32)
@@ -2081,7 +2488,7 @@ def signup(user: SignupRequest, db=Depends(get_db)):
         user_id = cur.fetchone()[0]
         conn.commit()
 
-        logger.info("New user signed up: %s (id=%s)", email, user_id)
+        logger.info("New user signed up (user_id=%s)", user_id)
         return {"status": "success", "user_id": user_id}
 
     except HTTPException:
@@ -2096,10 +2503,22 @@ def signup(user: SignupRequest, db=Depends(get_db)):
 
 
 @app.post("/login", response_model=LoginResponse)
-def login(user: LoginRequest, db=Depends(get_db)):
+def login(user: LoginRequest, db=Depends(get_db), request: Request = None):
     conn, cur = db
     email = normalize_email(user.email)
     validate_required_text(user.password, "Password")
+    client_ip = _get_client_ip(request)
+    ip_email_key = _rate_limit_bucket_key("login_ip_email", f"{client_ip}\x00{email}")
+    ip_key = _rate_limit_bucket_key("login_ip", client_ip)
+    login_buckets = [
+        (ip_email_key, "login_ip_email", RATE_LIMIT_LOGIN_IP_EMAIL_MAX_FAILURES),
+        (ip_key, "login_ip", RATE_LIMIT_LOGIN_IP_MAX_FAILURES),
+    ]
+    now = datetime.now(timezone.utc)
+    unavailable_msg = "Authentication service temporarily unavailable. Please try again shortly."
+    locked_msg = "Too many failed sign-in attempts. Please wait and try again."
+
+    _check_rate_limits(conn, [ip_email_key, ip_key], now, locked_msg, unavailable_msg)
 
     try:
         cur.execute(
@@ -2109,17 +2528,25 @@ def login(user: LoginRequest, db=Depends(get_db)):
         row = cur.fetchone()
 
         if not row:
+            verify_password(user.password, _DUMMY_PASSWORD_HASH)
+            _record_rate_limit_failure(conn, login_buckets, now, locked_msg, unavailable_msg)
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
         user_id, name, stored_hash, is_active, token_version = row
 
         if is_active is not True:
+            verify_password(user.password, _DUMMY_PASSWORD_HASH)
+            _record_rate_limit_failure(conn, login_buckets, now, locked_msg, unavailable_msg)
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
         if not verify_password(user.password, stored_hash):
+            _record_rate_limit_failure(conn, login_buckets, now, locked_msg, unavailable_msg)
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
-        logger.info("User logged in: %s", email)
+        # Clear only the composite (ip, email) bucket so unrelated accounts remain protected.
+        _clear_rate_limit_bucket(conn, ip_email_key, unavailable_msg, commit=True)
+
+        logger.info("User logged in (user_id=%s)", user_id)
         access_token = create_access_token(user_id, token_version)
         return {"status": "success", "user_id": user_id, "name": name, "access_token": access_token}
 
@@ -3036,8 +3463,17 @@ def delete_account(
     db=Depends(get_db),
 ):
     conn, cur = db
-    validate_required_text(confirmation.password, "Password")
+    if not isinstance(confirmation.password, str) or not confirmation.password.strip():
+        raise HTTPException(status_code=422, detail="Current password is required")
 
+    delete_bucket_key = _rate_limit_bucket_key("delete_account_user", str(user_id))
+    now = datetime.now(timezone.utc)
+    unavailable_msg = "Account service temporarily unavailable. Account was not deleted."
+    locked_msg = "Too many failed password attempts. Please wait and try again."
+
+    _check_rate_limits(conn, [delete_bucket_key], now, locked_msg, unavailable_msg)
+
+    wrong_password = False
     try:
         # Lock the account row while verifying credentials and performing deletion.
         # A concurrent password reset cannot race this destructive operation.
@@ -3051,7 +3487,7 @@ def delete_account(
             (user_id,),
         )
         row = cur.fetchone()
-        if not row:
+        if not row or not row[0]:
             raise HTTPException(status_code=401, detail="Account is no longer available")
 
         try:
@@ -3060,15 +3496,17 @@ def delete_account(
             password_matches = False
 
         if not password_matches:
-            raise HTTPException(status_code=403, detail="Password confirmation failed")
+            wrong_password = True
+            conn.rollback()
+        else:
+            cur.execute("DELETE FROM user_statement_coverage WHERE user_id = %s", (user_id,))
+            cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
+            cur.execute("DELETE FROM login_rate_limits WHERE bucket_key = %s", (delete_bucket_key,))
+            cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
+            conn.commit()
 
-        cur.execute("DELETE FROM user_statement_coverage WHERE user_id = %s", (user_id,))
-        cur.execute("DELETE FROM transactions WHERE user_id = %s", (user_id,))
-        cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
-        conn.commit()
-
-        logger.info("Account and transactions deleted for user %s", user_id)
-        return {"message": "Account deleted successfully"}
+            logger.info("Account and transactions deleted for user %s", user_id)
+            return {"message": "Account deleted successfully"}
 
     except HTTPException:
         conn.rollback()
@@ -3077,6 +3515,16 @@ def delete_account(
         conn.rollback()
         logger.exception("Delete account failed")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+    if wrong_password:
+        _record_rate_limit_failure(
+            conn,
+            [(delete_bucket_key, "delete_account_user", RATE_LIMIT_DELETE_ACCOUNT_MAX_FAILURES)],
+            now,
+            locked_msg,
+            unavailable_msg,
+        )
+        raise HTTPException(status_code=403, detail="Password confirmation failed")
 
 
 # -------------------------------

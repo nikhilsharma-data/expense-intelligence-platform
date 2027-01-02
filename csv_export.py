@@ -12,15 +12,18 @@ import pandas as pd
 
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
+_LEADING_DANGEROUS_CHARS = ("=", "+", "-", "@", "\t", "\r", "\n", "\v", "\f", "\uFEFF")
 
 
 def neutralize_spreadsheet_formula(value):
-    """Prefix formula-like text with an apostrophe; leave non-text values intact."""
-    if not isinstance(value, str):
+    """Prefix formula-like or control-prefixed text with an apostrophe; leave non-text values intact."""
+    if not isinstance(value, str) or not value:
         return value
 
-    # Spreadsheet applications may ignore leading whitespace/control characters
-    # when deciding whether a cell begins with a formula.
+    # Neutralize direct formula triggers and leading control/BOM characters even
+    # when followed by ordinary text, plus formula triggers after leading whitespace.
+    if value[0] in _LEADING_DANGEROUS_CHARS:
+        return "'" + value
     significant = value.lstrip(" \t\r\n\v\f\uFEFF")
     if significant and significant[0] in _FORMULA_PREFIXES:
         return "'" + value
