@@ -328,27 +328,123 @@ def test_account_deletion_rolls_back_if_user_delete_fails(monkeypatch):
     conn = MagicMock()
     cur = MagicMock()
     cur.fetchone.return_value = ("stored-bcrypt-hash",)
-    cur.execute.side_effect = [None, None, None, RuntimeError("simulated user delete failure")]
+    cur.execute.side_effect = [None, None, None, None, RuntimeError("simulated user delete failure")]
     monkeypatch.setattr(main, "verify_password", lambda _plain, _stored: True)
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
 
     with pytest.raises(HTTPException) as error:
         main.delete_account(
-            main.DeleteAccountRequest(password="current-password"),
+            confirmation=main.DeleteAccountRequest(password="current-password"),
             user_id=41,
             db=(conn, cur),
         )
 
     assert error.value.status_code == 500
-    assert cur.execute.call_count == 4
+    assert cur.execute.call_count == 5
+    assert "FOR UPDATE" in cur.execute.call_args_list[0].args[0]
     assert cur.execute.call_args_list[0].args[1] == (41,)
-    assert cur.execute.call_args_list[1].args[1] == (41,)
-    assert cur.execute.call_args_list[2].args[1] == (41,)
-    assert cur.execute.call_args_list[3].args[1] == (41,)
-    assert "SELECT password_hash" in cur.execute.call_args_list[0].args[0]
     assert "DELETE FROM user_statement_coverage WHERE user_id = %s" in cur.execute.call_args_list[1].args[0]
+    assert cur.execute.call_args_list[1].args[1] == (41,)
     assert "DELETE FROM transactions WHERE user_id = %s" in cur.execute.call_args_list[2].args[0]
-    assert "DELETE FROM users WHERE id = %s" in cur.execute.call_args_list[3].args[0]
+    assert cur.execute.call_args_list[2].args[1] == (41,)
+    assert "DELETE FROM login_rate_limits WHERE bucket_key = %s" in cur.execute.call_args_list[3].args[0]
+    assert "DELETE FROM users WHERE id = %s" in cur.execute.call_args_list[4].args[0]
+    assert cur.execute.call_args_list[4].args[1] == (41,)
     conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()
+
+
+def test_account_deletion_rejects_blank_and_wrong_password_without_deleting(monkeypatch):
+    conn = MagicMock()
+    cur = MagicMock()
+    with pytest.raises(HTTPException) as blank_error:
+        main.delete_account(
+            confirmation=main.DeleteAccountRequest(password="   "),
+            user_id=41,
+            db=(conn, cur),
+        )
+    assert blank_error.value.status_code == 422
+    cur.execute.assert_not_called()
+    conn.commit.assert_not_called()
+
+    recorded = []
+    cur.fetchone.return_value = ("stored-hash",)
+    monkeypatch.setattr(main, "verify_password", lambda _pw, _h: False)
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        main,
+        "_record_rate_limit_failure",
+        lambda _conn, buckets, *_args, **_kwargs: recorded.extend(buckets),
+    )
+
+    with pytest.raises(HTTPException) as wrong_error:
+        main.delete_account(
+            confirmation=main.DeleteAccountRequest(password="wrong-password"),
+            user_id=41,
+            db=(conn, cur),
+        )
+    assert wrong_error.value.status_code == 403
+    assert wrong_error.value.detail == "Password confirmation failed"
+    assert cur.execute.call_count == 1
+    assert "FOR UPDATE" in cur.execute.call_args_list[0].args[0]
+    assert not any("DELETE" in str(c.args[0]) for c in cur.execute.call_args_list)
+    assert len(recorded) == 1
+    assert recorded[0][1] == "delete_account_user"
+    conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()
+
+
+def test_account_deletion_succeeds_with_correct_password(monkeypatch):
+    conn = MagicMock()
+    cur = MagicMock()
+    cur.fetchone.return_value = ("stored-hash",)
+    monkeypatch.setattr(main, "verify_password", lambda pw, _h: pw == "correct-password")
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
+
+    result = main.delete_account(
+        confirmation=main.DeleteAccountRequest(password="correct-password"),
+        user_id=55,
+        db=(conn, cur),
+    )
+    assert result == {"message": "Account deleted successfully"}
+    assert cur.execute.call_count == 5
+    conn.commit.assert_called_once()
+    conn.rollback.assert_not_called()
+
+
+def test_account_deletion_http_requires_auth_and_password(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main.app.router, "on_startup", [])
+    unauth = TestClient(main.app).request(
+        "DELETE", "/delete-account", json={"password": "any-password"}
+    )
+    assert unauth.status_code == 401
+
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: 41
+    main.app.dependency_overrides[main.get_db] = lambda: (MagicMock(), MagicMock())
+    try:
+        missing = TestClient(main.app).delete("/delete-account")
+        assert missing.status_code == 422
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_account_deletion_fails_closed_when_rate_limit_storage_unavailable():
+    conn = MagicMock()
+    rl_cursor = MagicMock()
+    rl_cursor.execute.side_effect = RuntimeError("db down")
+    conn.cursor.return_value.__enter__.return_value = rl_cursor
+    cur = MagicMock()
+
+    with pytest.raises(HTTPException) as error:
+        main.delete_account(
+            confirmation=main.DeleteAccountRequest(password="correct-password"),
+            user_id=41,
+            db=(conn, cur),
+        )
+    assert error.value.status_code == 503
+    cur.execute.assert_not_called()
     conn.commit.assert_not_called()
 
 

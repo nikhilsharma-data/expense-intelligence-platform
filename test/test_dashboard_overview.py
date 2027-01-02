@@ -1495,3 +1495,268 @@ def test_settings_delete_alerts_use_scoped_high_contrast_css():
     assert '.st-key-settings_delete_controls [data-testid="stAlert"]:has([data-testid="stAlertContentError"])' in source
     assert "#78350F" in source and "#FEF3C7" in source
     assert "#7F1D1D" in source and "#FEE2E2" in source
+
+
+def _load_csv_sanitizers():
+    from csv_export import neutralize_spreadsheet_formula, safe_csv_bytes
+
+    def sanitize_frame(frame):
+        import pandas as pd
+
+        export = frame.loc[:, ["date", "description", "amount", "category"]].copy()
+        export["amount"] = pd.to_numeric(export["amount"], errors="coerce")
+        for col in ("date", "description", "category"):
+            export[col] = export[col].map(
+                lambda value: "" if value is None or (isinstance(value, float) and pd.isna(value)) else neutralize_spreadsheet_formula(value)
+            )
+        assert isinstance(safe_csv_bytes(export), bytes)
+        return export
+
+    return (
+        lambda value: "" if value is None or (isinstance(value, float) and value != value) else neutralize_spreadsheet_formula(value),
+        sanitize_frame,
+    )
+
+
+def test_csv_formula_sanitization_escapes_text_triggers_and_preserves_numbers():
+    import pandas as pd
+
+    escape_cell, sanitize_frame = _load_csv_sanitizers()
+    assert escape_cell("=SUM(A1:A2)") == "'=SUM(A1:A2)"
+    assert escape_cell("+1+1") == "'+1+1"
+    assert escape_cell("-2+3") == "'-2+3"
+    assert escape_cell("@cmd|' /C calc'!A0") == "'@cmd|' /C calc'!A0"
+    assert escape_cell("\t=1") == "'\t=1"
+    assert escape_cell("\r=1") == "'\r=1"
+    assert escape_cell("\n=1") == "'\n=1"
+    assert escape_cell("  =SUM(A1)") == "'  =SUM(A1)"
+    assert escape_cell("\t+1+1") == "'\t+1+1"
+    assert escape_cell(" -2+3") == "' -2+3"
+    assert escape_cell("   @foo") == "'   @foo"
+    assert escape_cell("\n=1") == "'\n=1"
+    assert escape_cell("Coffee-Shop") == "Coffee-Shop"
+    assert escape_cell("2026-01-02") == "2026-01-02"
+    assert escape_cell("") == ""
+    assert escape_cell(None) == ""
+    assert escape_cell(float("nan")) == ""
+    assert escape_cell(-12.5) == -12.5
+    assert escape_cell(250) == 250
+    assert escape_cell(True) is True
+
+    original = pd.DataFrame(
+        [
+            {
+                "id": 99,
+                "date": "=2026-01-01",
+                "description": "  +HYPERLINK(\"https://example.invalid\")",
+                "amount": -12.5,
+                "category": "@Food",
+                "needs_categorization": True,
+                "categorization_explanation": {"explanation_method": "fallback"},
+            },
+            {
+                "id": 100,
+                "date": "2026-01-02",
+                "description": "Normal-Cafe",
+                "amount": 500.0,
+                "category": "Income",
+                "needs_categorization": False,
+                "categorization_explanation": {"explanation_method": "keyword_rule"},
+            },
+            {
+                "id": 101,
+                "date": None,
+                "description": "-10+20",
+                "amount": "not-a-number",
+                "category": "\tUtilities",
+                "needs_categorization": False,
+                "categorization_explanation": None,
+            },
+        ]
+    )
+    sanitized = sanitize_frame(original)
+    assert list(sanitized.columns) == ["date", "description", "amount", "category"]
+    assert original.loc[0, "description"] == "  +HYPERLINK(\"https://example.invalid\")"
+    assert sanitized.loc[0, "date"] == "'=2026-01-01"
+    assert sanitized.loc[0, "description"] == "'  +HYPERLINK(\"https://example.invalid\")"
+    assert sanitized.loc[0, "category"] == "'@Food"
+    assert sanitized.loc[0, "amount"] == -12.5
+    assert sanitized.loc[1, "date"] == "2026-01-02"
+    assert sanitized.loc[1, "description"] == "Normal-Cafe"
+    assert sanitized.loc[1, "amount"] == 500.0
+    assert sanitized.loc[2, "date"] == ""
+    assert sanitized.loc[2, "description"] == "'-10+20"
+    assert sanitized.loc[2, "category"] == "'\tUtilities"
+    assert pd.isna(sanitized.loc[2, "amount"])
+
+
+def test_transactions_both_csv_exports_escape_formulas_and_leave_table_unchanged(monkeypatch):
+    import csv
+    from io import StringIO
+    import streamlit as st
+
+    downloads = {}
+    original_download_button = st.download_button
+
+    def capture_download_button(label, data, file_name=None, mime=None, *args, **kwargs):
+        downloads[label] = data
+        return original_download_button(label, data, file_name=file_name, mime=mime, *args, **kwargs)
+
+    monkeypatch.setattr(st, "download_button", capture_download_button)
+    overview = _base_overview(needs_count=0)
+    rows = [
+        {
+            "id": 10,
+            "date": "2026-01-02",
+            "description": "=SUM(1,2)",
+            "amount": -12.5,
+            "category": "@Food",
+            "needs_categorization": False,
+            "categorization_explanation": {"explanation_method": "keyword_rule", "explanation": "rule"},
+        },
+        {
+            "id": 11,
+            "date": "2026-01-03",
+            "description": "  +1+1",
+            "amount": 500.0,
+            "category": "-Income",
+            "needs_categorization": False,
+            "categorization_explanation": {"explanation_method": "fallback", "explanation": "fb"},
+        },
+    ]
+
+    def fake_get(url, **_kwargs):
+        if url.endswith("/me"):
+            return SimpleNamespace(status_code=200, json=lambda: {"id": 73, "name": "CSV User", "email": "c@example.com", "role": "user", "is_active": True}, text="")
+        if url.endswith("/dashboard-overview"):
+            return SimpleNamespace(status_code=200, json=lambda: overview, text="")
+        return SimpleNamespace(status_code=200, json=lambda: rows, headers={"X-Has-More": "false"}, text="")
+
+    app = _authenticated_app(monkeypatch, fake_get, name="CSV User")
+    app.radio(key="workspace_page").set_value("Transactions")
+    app.run(timeout=20)
+
+    # Display DataFrame remains untouched (not quote-prefixed).
+    displayed = app.dataframe[0].value
+    assert list(displayed.columns) == ["Date", "Description", "Amount (imported units)", "Category"]
+    assert list(displayed["Description"]) == ["=SUM(1,2)", "  +1+1"]
+    assert list(displayed["Category"]) == ["@Food", "-Income"]
+
+    app.button(key="prepare_all_export").click().run(timeout=20)
+    for label in ("Export current page as CSV", "Download all filtered transactions"):
+        csv_text = downloads[label].decode("utf-8")
+        parsed = list(csv.reader(StringIO(csv_text)))
+        assert parsed == [
+            ["date", "description", "amount", "category"],
+            ["2026-01-02", "'=SUM(1,2)", "-12.5", "'@Food"],
+            ["2026-01-03", "'  +1+1", "500.0", "'-Income"],
+        ]
+        assert "categorization_explanation" not in csv_text
+        assert "needs_categorization" not in csv_text
+
+
+def test_settings_delete_account_requires_password_and_handles_errors(monkeypatch):
+    delete_calls = []
+    overview = _base_overview(needs_count=0)
+
+    def fake_get(url, **_kwargs):
+        if url.endswith("/me"):
+            return SimpleNamespace(status_code=200, json=lambda: {"id": 73, "name": "Delete User", "email": "d@example.com", "role": "user", "is_active": True}, text="")
+        if url.endswith("/merchant-rules"):
+            return SimpleNamespace(status_code=200, json=lambda: [], text="")
+        return SimpleNamespace(status_code=200, json=lambda: overview, text="")
+
+    def fake_delete_error(status_code, detail):
+        def _handler(url, **kwargs):
+            delete_calls.append((url, kwargs))
+            return SimpleNamespace(status_code=status_code, json=lambda: {"detail": detail}, text="")
+        return _handler
+
+    app = _authenticated_app(monkeypatch, fake_get, name="Delete User")
+    app.radio(key="workspace_page").set_value("Settings")
+    app.run(timeout=20)
+
+    assert app.button(key="del_acct").disabled is True
+    app.checkbox(key="confirm_acct").set_value(True)
+    app.run(timeout=20)
+    assert app.button(key="del_acct").disabled is False
+
+    # Blank / whitespace password blocked without sending HTTP DELETE.
+    monkeypatch.setattr(requests, "delete", fake_delete_error(200, "should not run"))
+    app.text_input(key="delete_account_password").set_value("   ")
+    app.run(timeout=20)
+    app.button(key="del_acct").click().run(timeout=20)
+    assert delete_calls == []
+    assert any("Enter your current password" in e.value for e in app.error)
+    assert app.session_state["logged_in"] is True
+
+    # 403 wrong password keeps session logged in and surfaces error.
+    monkeypatch.setattr(requests, "delete", fake_delete_error(403, "Incorrect password"))
+    app.text_input(key="delete_account_password").set_value("wrong-pw")
+    app.run(timeout=20)
+    app.button(key="del_acct").click().run(timeout=20)
+    assert len(delete_calls) == 1
+    assert delete_calls[-1][0].endswith("/delete-account")
+    assert delete_calls[-1][1]["headers"] == {"Authorization": "Bearer synthetic-token"}
+    assert delete_calls[-1][1]["json"] == {"password": "wrong-pw"}
+    assert app.session_state["logged_in"] is True
+    assert any("Incorrect password" in e.value for e in app.error)
+
+    # 429 and 503 also keep the session intact.
+    monkeypatch.setattr(requests, "delete", fake_delete_error(429, "Too many failed password attempts."))
+    app.button(key="del_acct").click().run(timeout=20)
+    assert app.session_state["logged_in"] is True
+    assert any("Too many failed password attempts" in e.value for e in app.error)
+
+    monkeypatch.setattr(requests, "delete", fake_delete_error(503, "Account service temporarily unavailable."))
+    app.button(key="del_acct").click().run(timeout=20)
+    assert app.session_state["logged_in"] is True
+    assert any("temporarily unavailable" in e.value for e in app.error)
+
+    # 200 resets session and clears delete_account_password and confirm_acct.
+    monkeypatch.setattr(requests, "delete", fake_delete_error(200, "Account deleted successfully"))
+    app.text_input(key="delete_account_password").set_value("correct-pw")
+    app.run(timeout=20)
+    app.button(key="del_acct").click().run(timeout=20)
+    assert delete_calls[-1][1]["json"] == {"password": "correct-pw"}
+    assert app.session_state["logged_in"] is False
+    assert "delete_account_password" not in app.session_state
+    assert "confirm_acct" not in app.session_state
+
+
+def test_login_handles_rate_limit_429_and_service_unavailable_503(monkeypatch):
+    monkeypatch.setattr(
+        requests,
+        "post",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "120"},
+            json=lambda: {"detail": "Too many failed sign-in attempts."},
+            text="",
+        ),
+    )
+    app_429 = AppTest.from_file(str(DASHBOARD)).run(timeout=20)
+    app_429.text_input(key="login_email").set_value("user@example.com")
+    app_429.text_input(key="login_password").set_value("wrong-pw")
+    app_429.button(key="login_btn").click().run(timeout=20)
+    assert not app_429.exception
+    assert app_429.session_state["logged_in"] is False
+    assert any("120 seconds" in e.value for e in app_429.error)
+
+    monkeypatch.setattr(
+        requests,
+        "post",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status_code=503,
+            headers={},
+            json=lambda: {"detail": "Sign-in is temporarily unavailable."},
+            text="",
+        ),
+    )
+    app_503 = AppTest.from_file(str(DASHBOARD)).run(timeout=20)
+    app_503.text_input(key="login_email").set_value("user@example.com")
+    app_503.text_input(key="login_password").set_value("wrong-pw")
+    app_503.button(key="login_btn").click().run(timeout=20)
+    assert not app_503.exception
+    assert app_503.session_state["logged_in"] is False
+    assert any("temporarily unavailable" in e.value for e in app_503.error)

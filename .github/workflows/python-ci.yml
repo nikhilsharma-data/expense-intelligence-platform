@@ -44,7 +44,7 @@ jobs:
       - name: Run safe test suite
         run: python -m pytest -m "not integration" -q
         env:
-          JWT_SECRET_KEY: ci-only-not-a-real-secret
+          JWT_SECRET_KEY: ci-only-dummy-hs256-key-not-for-production
 
   postgres-integration-tests:
     name: PostgreSQL integration suite
@@ -81,7 +81,7 @@ jobs:
       - name: Run guarded PostgreSQL integration suite
         run: python -m pytest -m integration -q
         env:
-          JWT_SECRET_KEY: ci-only-not-a-real-secret
+          JWT_SECRET_KEY: ci-only-dummy-hs256-key-not-for-production
           RUN_POSTGRES_INTEGRATION: "1"
           ALLOW_TEST_DB_DESTRUCTIVE_SETUP: "1"
           TEST_DATABASE_URL: postgresql://postgres:ci_test_only@localhost:5432/expense_intelligence_test

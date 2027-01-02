@@ -14,6 +14,8 @@ def test_account_deletion_rejects_an_incorrect_password_without_deleting_data(mo
     conn = MagicMock()
     cursor = MagicMock()
     cursor.fetchone.return_value = ("stored-bcrypt-hash",)
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(main, "verify_password", lambda _plain, _stored: False)
 
     with pytest.raises(HTTPException) as error:
@@ -34,6 +36,7 @@ def test_account_deletion_checks_password_before_deleting_all_user_data(monkeypa
     conn = MagicMock()
     cursor = MagicMock()
     cursor.fetchone.return_value = ("stored-bcrypt-hash",)
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         main,
         "verify_password",
@@ -59,6 +62,7 @@ def test_account_deletion_rejects_a_missing_or_inactive_account(monkeypatch):
     conn = MagicMock()
     cursor = MagicMock()
     cursor.fetchone.return_value = None
+    monkeypatch.setattr(main, "_check_rate_limits", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         main,
         "verify_password",

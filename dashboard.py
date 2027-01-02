@@ -388,6 +388,8 @@ def reset_session():
     st.session_state.filtered_export_filter_signature = None
     st.session_state._active_statement_user_id = None
     st.session_state.pop("_pending_workspace_page", None)
+    st.session_state.pop("delete_account_password", None)
+    st.session_state.pop("confirm_acct", None)
     clear_statement_state()
     clear_categorization_widget_keys()
 
@@ -572,6 +574,16 @@ if not st.session_state.logged_in:
                     clear_dashboard_widget_state()
                     st.success("Login successful!")
                     st.rerun()
+                elif response.status_code == 429:
+                    retry_after = response.headers.get("Retry-After")
+                    wait_hint = (
+                        f" Please wait about {retry_after} seconds and try again."
+                        if retry_after and str(retry_after).isdigit()
+                        else " Please wait and try again later."
+                    )
+                    st.error(response_detail(response, "Too many failed sign-in attempts.") + wait_hint)
+                elif response.status_code == 503:
+                    st.error(response_detail(response, "Sign-in is temporarily unavailable. Please try again shortly."))
                 else:
                     st.error(response_detail(response, "Login failed"))
 
@@ -1237,6 +1249,7 @@ elif page == "Transactions":
                                     f"Showing the first {max_review_cards:,} of {len(review_rows):,} transactions needing review on this page. Use search or filters to narrow results."
                                 )
                     export_frame = pd.DataFrame(rows, columns=["date", "description", "amount", "category"])
+                    export_frame["amount"] = pd.to_numeric(export_frame["amount"], errors="coerce")
                     display_frame = export_frame.rename(columns={"date": "Date", "description": "Description", "amount": amount_column_label, "category": "Category"})
                     st.dataframe(display_frame, use_container_width=True, hide_index=True)
                     with st.expander("Why was a transaction categorized this way?"):
@@ -1285,6 +1298,7 @@ elif page == "Transactions":
             if response.status_code == 200:
                 export_rows = response.json()
                 export_frame = pd.DataFrame(export_rows, columns=["date", "description", "amount", "category"])
+                export_frame["amount"] = pd.to_numeric(export_frame["amount"], errors="coerce")
                 st.session_state.filtered_export_csv = safe_csv_bytes(export_frame)
                 st.success(f"Prepared {len(export_frame):,} filtered rows for export.")
             elif response.status_code == 401:
@@ -1938,12 +1952,13 @@ elif page == "Settings":
                 key="delete_account_password",
                 disabled=not confirm_account_deletion,
             )
-            if confirm_account_deletion and st.button(
+            if st.button(
                 "Delete my account",
                 key="del_acct",
                 type="primary",
+                disabled=not confirm_account_deletion,
             ):
-                if not delete_account_password:
+                if not delete_account_password or not delete_account_password.strip():
                     st.error("Enter your current password to confirm account deletion.")
                 else:
                     try:
@@ -1960,6 +1975,12 @@ elif page == "Settings":
                             st.rerun()
                         elif response.status_code == 401:
                             handle_unauthorized(response)
+                        elif response.status_code == 403:
+                            st.error(response_detail(response, "Password confirmation failed"))
+                        elif response.status_code == 429:
+                            st.error(response_detail(response, "Too many failed password attempts. Please wait and try again."))
+                        elif response.status_code == 503:
+                            st.error(response_detail(response, "Account service temporarily unavailable. Account was not deleted."))
                         else:
                             st.error(response_detail(response, "Deletion failed."))
                     except Exception:
