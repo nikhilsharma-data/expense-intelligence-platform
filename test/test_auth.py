@@ -353,6 +353,7 @@ def test_rate_limit_bucket_keys_are_hmac_sha256_digests_without_pii():
 
 def test_login_rate_limit_locks_after_threshold_and_ignores_spoofed_xff(monkeypatch):
     store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "ENABLE_IP_RATE_LIMIT", True)
     monkeypatch.setattr(main, "_check_rate_limits", store.check)
     monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
     monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
@@ -394,6 +395,7 @@ def test_login_rate_limit_locks_after_threshold_and_ignores_spoofed_xff(monkeypa
 
 def test_login_rate_limit_ip_ceiling_and_selective_clear(monkeypatch):
     store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "ENABLE_IP_RATE_LIMIT", True)
     monkeypatch.setattr(main, "_check_rate_limits", store.check)
     monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
     monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
@@ -429,6 +431,7 @@ def test_login_rate_limit_ip_ceiling_and_selective_clear(monkeypatch):
 
 def test_login_rate_limit_window_expiry_allows_success(monkeypatch):
     store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "ENABLE_IP_RATE_LIMIT", True)
     monkeypatch.setattr(main, "_check_rate_limits", store.check)
     monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
     monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
@@ -483,21 +486,70 @@ def test_login_http_injects_request_for_rate_limiting(monkeypatch):
     monkeypatch.setattr(main, "_check_rate_limits", fake_check)
     monkeypatch.setattr(main, "_clear_rate_limit_bucket", fake_clear)
 
+    # Default mode (ENABLE_IP_RATE_LIMIT=False): per-email HMAC bucket only, no global proxy-IP bucket.
+    assert main.ENABLE_IP_RATE_LIMIT is False
     response = TestClient(main.app).post(
         "/login",
         json={"email": "user@example.com", "password": "good-pw"},
         headers={"X-Forwarded-For": "10.0.0.99"},
     )
-
     assert response.status_code == 200
     assert response.json()["status"] == "success"
+    email_only_key = main._rate_limit_bucket_key("login_ip_email", "user@example.com")
+    assert seen["bucket_keys"] == [email_only_key]
+    assert seen["cleared_key"] == email_only_key
+    spoofed_key = main._rate_limit_bucket_key("login_ip_email", "10.0.0.99\x00user@example.com")
+    assert spoofed_key not in seen["bucket_keys"]
+
+    # Opt-in mode (ENABLE_IP_RATE_LIMIT=True): FastAPI injects Request.client.host and ignores XFF.
+    monkeypatch.setattr(main, "ENABLE_IP_RATE_LIMIT", True)
+    response_ip = TestClient(main.app).post(
+        "/login",
+        json={"email": "user@example.com", "password": "good-pw"},
+        headers={"X-Forwarded-For": "10.0.0.99"},
+    )
+    assert response_ip.status_code == 200
     expected_ip = "testclient"
     expected_ip_email = main._rate_limit_bucket_key("login_ip_email", f"{expected_ip}\x00user@example.com")
     expected_ip_only = main._rate_limit_bucket_key("login_ip", expected_ip)
     assert seen["bucket_keys"] == [expected_ip_email, expected_ip_only]
     assert seen["cleared_key"] == expected_ip_email
-    spoofed_key = main._rate_limit_bucket_key("login_ip_email", "10.0.0.99\x00user@example.com")
     assert spoofed_key not in seen["bucket_keys"]
+
+
+def test_default_proxy_safe_mode_prevents_shared_ip_lockout(monkeypatch):
+    assert main.ENABLE_IP_RATE_LIMIT is False
+    store = _FakeRateLimitStore()
+    monkeypatch.setattr(main, "_check_rate_limits", store.check)
+    monkeypatch.setattr(main, "_record_rate_limit_failure", store.record)
+    monkeypatch.setattr(main, "_clear_rate_limit_bucket", store.clear)
+    monkeypatch.setattr(main, "verify_password", lambda pw, _h: pw == "good-pw")
+
+    cur = MagicMock()
+    cur.fetchone.return_value = (11, "User", "stored-hash", True, 0)
+    conn = MagicMock()
+    shared_proxy_req = _fake_request("100.64.0.1")
+
+    # 35 failures across distinct accounts on the same proxy IP must NOT create a login_ip lock.
+    for idx in range(35):
+        with pytest.raises(HTTPException) as err:
+            main.login(main.LoginRequest(email=f"other{idx}@example.com", password="wrong"), (conn, cur), shared_proxy_req)
+        assert err.value.status_code == 401
+    assert all(row["bucket_type"] == "login_ip_email" for row in store.rows.values())
+
+    # Unrelated user on that same proxy IP still signs in cleanly.
+    ok = main.login(main.LoginRequest(email="innocent@example.com", password="good-pw"), (conn, cur), shared_proxy_req)
+    assert ok["status"] == "success"
+
+    # Per-email limit still locks the targeted email after 10 failures.
+    for _ in range(9):
+        with pytest.raises(HTTPException) as err:
+            main.login(main.LoginRequest(email="target@example.com", password="wrong"), (conn, cur), shared_proxy_req)
+        assert err.value.status_code == 401
+    with pytest.raises(HTTPException) as lock_err:
+        main.login(main.LoginRequest(email="target@example.com", password="wrong"), (conn, cur), shared_proxy_req)
+    assert lock_err.value.status_code == 429
+    assert int(lock_err.value.headers["Retry-After"]) >= 1
 
 
 def test_delete_account_rate_limit_locks_after_repeated_wrong_passwords(monkeypatch):

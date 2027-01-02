@@ -77,6 +77,9 @@ if not JWT_SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY environment variable is required")
 
 # Rate-limiting configuration (durable PostgreSQL storage, HMAC-SHA256 bucket keys).
+# Keep IP-based login bucketing off unless a verified trusted-proxy boundary is configured;
+# otherwise all clients behind Render's proxy share a single login_ip lockout bucket.
+ENABLE_IP_RATE_LIMIT = os.getenv("ENABLE_IP_RATE_LIMIT", "false").strip().lower() == "true"
 RATE_LIMIT_WINDOW_SECONDS = 15 * 60
 RATE_LIMIT_LOGIN_IP_EMAIL_MAX_FAILURES = 10
 RATE_LIMIT_LOGIN_IP_MAX_FAILURES = 30
@@ -2507,18 +2510,28 @@ def login(user: LoginRequest, db=Depends(get_db), request: Request = None):
     conn, cur = db
     email = normalize_email(user.email)
     validate_required_text(user.password, "Password")
-    client_ip = _get_client_ip(request)
-    ip_email_key = _rate_limit_bucket_key("login_ip_email", f"{client_ip}\x00{email}")
-    ip_key = _rate_limit_bucket_key("login_ip", client_ip)
-    login_buckets = [
-        (ip_email_key, "login_ip_email", RATE_LIMIT_LOGIN_IP_EMAIL_MAX_FAILURES),
-        (ip_key, "login_ip", RATE_LIMIT_LOGIN_IP_MAX_FAILURES),
-    ]
+    if ENABLE_IP_RATE_LIMIT:
+        client_ip = _get_client_ip(request)
+        ip_email_key = _rate_limit_bucket_key("login_ip_email", f"{client_ip}\x00{email}")
+        ip_key = _rate_limit_bucket_key("login_ip", client_ip)
+        check_keys = [ip_email_key, ip_key]
+        login_buckets = [
+            (ip_email_key, "login_ip_email", RATE_LIMIT_LOGIN_IP_EMAIL_MAX_FAILURES),
+            (ip_key, "login_ip", RATE_LIMIT_LOGIN_IP_MAX_FAILURES),
+        ]
+    else:
+        # Without trusted proxy headers, enforce HMAC per-email login throttling
+        # only so users behind Render's proxy never share one global IP lockout.
+        ip_email_key = _rate_limit_bucket_key("login_ip_email", email)
+        check_keys = [ip_email_key]
+        login_buckets = [
+            (ip_email_key, "login_ip_email", RATE_LIMIT_LOGIN_IP_EMAIL_MAX_FAILURES),
+        ]
     now = datetime.now(timezone.utc)
     unavailable_msg = "Authentication service temporarily unavailable. Please try again shortly."
     locked_msg = "Too many failed sign-in attempts. Please wait and try again."
 
-    _check_rate_limits(conn, [ip_email_key, ip_key], now, locked_msg, unavailable_msg)
+    _check_rate_limits(conn, check_keys, now, locked_msg, unavailable_msg)
 
     try:
         cur.execute(
@@ -2543,7 +2556,7 @@ def login(user: LoginRequest, db=Depends(get_db), request: Request = None):
             _record_rate_limit_failure(conn, login_buckets, now, locked_msg, unavailable_msg)
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
-        # Clear only the composite (ip, email) bucket so unrelated accounts remain protected.
+        # Clear only the active login failure bucket so unrelated accounts remain protected.
         _clear_rate_limit_bucket(conn, ip_email_key, unavailable_msg, commit=True)
 
         logger.info("User logged in (user_id=%s)", user_id)
